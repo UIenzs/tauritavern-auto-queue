@@ -10,7 +10,7 @@
  */
 
 const EXT_NAMESPACE = 'tt-auto-send-queue';
-const EXT_VERSION = '1.0.2';
+const EXT_VERSION = '1.0.3';
 const SETTINGS_STORAGE_KEY = `${EXT_NAMESPACE}:settings:v1`;
 const FALLBACK_QUEUE_PREFIX = `${EXT_NAMESPACE}:queue:`;
 
@@ -31,7 +31,11 @@ const state = {
     isGenerating: false,
     stoppedByUser: false,
     dispatchSawActivity: false,
+    sawGeneratingThisTurn: false,
+    turnFinishPending: false,
+    eventsBound: false,
     dispatchWatchdogId: null,
+    runHeartbeatId: null,
     sentInRunCount: 0,
     cooldownEndAt: 0,
     cooldownTimerId: null,
@@ -355,8 +359,97 @@ function clearCooldownTimers() {
     state.cooldownEndAt = 0;
 }
 
+function stopRunHeartbeat() {
+    if (state.runHeartbeatId !== null) {
+        clearInterval(state.runHeartbeatId);
+        state.runHeartbeatId = null;
+    }
+}
+
+function startRunHeartbeat() {
+    stopRunHeartbeat();
+    state.runHeartbeatId = setInterval(() => {
+        if (state.status !== 'running') {
+            if (state.status !== 'cooldown') stopRunHeartbeat();
+            return;
+        }
+        const generating = isCurrentlyGenerating();
+        if (generating) {
+            state.sawGeneratingThisTurn = true;
+            state.dispatchSawActivity = true;
+            return;
+        }
+        // Transitioned from generating -> idle, but GENERATION_ENDED event didn't trigger yet
+        if (state.sawGeneratingThisTurn && !state.turnFinishPending) {
+            handleGenerationFinished('heartbeat');
+        }
+    }, 1000);
+}
+
+function handleGenerationFinished(_source) {
+    state.isGenerating = false;
+
+    if (state.stoppedByUser) {
+        state.stoppedByUser = false;
+        state.sawGeneratingThisTurn = false;
+        state.turnFinishPending = false;
+        if (state.status === 'running' || state.status === 'cooldown') {
+            setPaused('检测到手动停止生成');
+        } else {
+            renderUI();
+        }
+        return;
+    }
+
+    if (state.status !== 'running') {
+        state.sawGeneratingThisTurn = false;
+        renderUI();
+        return;
+    }
+
+    // Deduplicate multiple finish signals (GENERATION_ENDED + MutationObserver + heartbeat)
+    if (state.turnFinishPending) return;
+    state.turnFinishPending = true;
+    state.sawGeneratingThisTurn = false;
+
+    // Brief 350ms settle so ctx.chat finishes appending the assistant message before validation
+    setTimeout(() => {
+        state.turnFinishPending = false;
+        if (state.status !== 'running') return;
+        if (isCurrentlyGenerating()) {
+            // A new generation already started
+            state.sawGeneratingThisTurn = true;
+            return;
+        }
+
+        // All queued items have been sent and the final AI reply just finished
+        if (state.queue.length === 0) {
+            const hadSent = state.sentInRunCount > 0;
+            setIdle();
+            if (hadSent) {
+                triggerCompletionNotice();
+            }
+            return;
+        }
+
+        // Safety check before sending the next item
+        if (state.settings.pauseOnError) {
+            const check = verifyLastAssistantReply();
+            if (!check.ok) {
+                setPaused(check.reason);
+                return;
+            }
+        }
+
+        scheduleNextAfterCooldown();
+    }, 350);
+}
+
 function setPaused(reason) {
     clearCooldownTimers();
+    stopRunHeartbeat();
+    state.sawGeneratingThisTurn = false;
+    state.turnFinishPending = false;
     state.status = state.queue.length > 0 ? 'paused' : 'idle';
     state.pauseReason = reason || '';
     releaseWakeLock();
@@ -368,6 +461,9 @@ function setPaused(reason) {
 
 function setIdle() {
     clearCooldownTimers();
+    stopRunHeartbeat();
+    state.sawGeneratingThisTurn = false;
+    state.turnFinishPending = false;
     state.status = 'idle';
     state.pauseReason = '';
     state.sentInRunCount = 0;
@@ -384,10 +480,13 @@ function startQueue() {
     state.status = 'running';
     state.pauseReason = '';
     state.stoppedByUser = false;
+    state.turnFinishPending = false;
     requestWakeLock();
+    startRunHeartbeat();
     renderUI();
 
     if (isCurrentlyGenerating()) {
+        state.sawGeneratingThisTurn = true;
         showToast('队列已启动，等待当前 AI 回复完成后自动发送');
     } else {
         dispatchNextQueuedMessage();
@@ -445,6 +544,8 @@ async function dispatchNextQueuedMessage() {
     const nextItem = state.queue.shift();
     state.sentInRunCount += 1;
     state.dispatchSawActivity = false;
+    state.sawGeneratingThisTurn = false;
+    state.turnFinishPending = false;
     await saveQueueForCurrentChat();
     renderUI();
 
@@ -526,14 +627,42 @@ function verifyLastAssistantReply() {
 // SillyTavern Event Hooks
 // ---------------------------------------------------------------------------
 
+function bindDomGeneratingObserver() {
+    if (!document.body || window.__TT_AUTO_QUEUE_BODY_OBSERVER__) return;
+    let wasGenerating = document.body.dataset.generating === 'true';
+
+    const observer = new MutationObserver(() => {
+        const nowGenerating = document.body.dataset.generating === 'true';
+        if (nowGenerating && !wasGenerating) {
+            state.isGenerating = true;
+            state.dispatchSawActivity = true;
+            state.sawGeneratingThisTurn = true;
+            renderUI();
+        } else if (!nowGenerating && wasGenerating) {
+            handleGenerationFinished('dom-observer');
+        }
+        wasGenerating = nowGenerating;
+    });
+
+    observer.observe(document.body, {
+        attributes: true,
+        attributeFilter: ['data-generating'],
+    });
+    window.__TT_AUTO_QUEUE_BODY_OBSERVER__ = observer;
+}
+
 function bindSillyTavernEvents() {
+    bindDomGeneratingObserver();
+
+    if (state.eventsBound) return true;
     const ctx = getSTContext();
     const eventSource = ctx?.eventSource;
     const eventTypes = ctx?.event_types;
     if (!eventSource || !eventTypes) {
-        console.warn(`[${EXT_NAMESPACE}] eventSource not available`);
-        return;
+        return false;
     }
+
+    state.eventsBound = true;
 
     eventSource.on(eventTypes.MESSAGE_SENT, () => {
         state.dispatchSawActivity = true;
@@ -543,6 +672,7 @@ function bindSillyTavernEvents() {
         state.isGenerating = true;
         state.stoppedByUser = false;
         state.dispatchSawActivity = true;
+        state.sawGeneratingThisTurn = true;
         if (state.status === 'cooldown') {
             clearCooldownTimers();
             state.status = 'running';
@@ -561,48 +691,17 @@ function bindSillyTavernEvents() {
     });
 
     eventSource.on(eventTypes.GENERATION_ENDED, () => {
-        state.isGenerating = false;
-
-        if (state.stoppedByUser) {
-            state.stoppedByUser = false;
-            if (state.status === 'running' || state.status === 'cooldown') {
-                setPaused('检测到手动停止生成');
-            }
-            return;
-        }
-
-        if (state.status !== 'running') {
-            renderUI();
-            return;
-        }
-
-        // All queued items have been sent and the final AI reply just finished
-        if (state.queue.length === 0) {
-            const hadSent = state.sentInRunCount > 0;
-            setIdle();
-            if (hadSent) {
-                triggerCompletionNotice();
-            }
-            return;
-        }
-
-        // Safety check before sending the next item
-        if (state.settings.pauseOnError) {
-            const check = verifyLastAssistantReply();
-            if (!check.ok) {
-                setPaused(check.reason);
-                return;
-            }
-        }
-
-        scheduleNextAfterCooldown();
+        handleGenerationFinished('event-generation-ended');
     });
 
     eventSource.on(eventTypes.CHAT_CHANGED, async () => {
         const wasActive = state.status === 'running' || state.status === 'cooldown';
         clearCooldownTimers();
+        stopRunHeartbeat();
         state.isGenerating = false;
         state.stoppedByUser = false;
+        state.sawGeneratingThisTurn = false;
+        state.turnFinishPending = false;
         state.editingId = null;
         state.sentInRunCount = 0;
 
@@ -618,8 +717,13 @@ function bindSillyTavernEvents() {
             if (state.status === 'running' || state.status === 'cooldown') {
                 requestWakeLock();
             }
+            if (state.status === 'running' && state.sawGeneratingThisTurn && !isCurrentlyGenerating()) {
+                handleGenerationFinished('visibility-resume');
+            }
         }
     });
+
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -731,6 +835,11 @@ function buildPanelDOM() {
                 <button type="button" class="ttaq-btn ttaq-btn-primary" id="ttaq_toggle_run_btn">▶ 开始队列</button>
                 <button type="button" class="ttaq-btn" id="ttaq_send_now_btn" title="立即发送队首消息">⏭ 立即发下一条</button>
                 <button type="button" class="ttaq-btn ttaq-btn-danger" id="ttaq_clear_btn">🗑 清空</button>
+                <label class="ttaq-inline-delay" title="AI 回复完成后等待多少秒发送下一条">
+                    <span>间隔</span>
+                    <input type="number" id="ttaq_delay_input" min="0.5" max="60" step="0.5" />
+                    <span>秒</span>
+                </label>
             </div>
 
             <div class="ttaq-body">
@@ -738,12 +847,12 @@ function buildPanelDOM() {
                     <textarea
                         class="ttaq-textarea"
                         id="ttaq_composer_input"
-                        placeholder="输入提前准备好的消息…&#10;提示：写多段内容并用【空行】隔开，可点击「按空行批量添加」一次拆成多条！"
+                        placeholder="输入提前准备好的消息…&#10;提示：每写一行按回车，点「按换行批量添加」即可每行拆成一条！"
                     ></textarea>
                     <div class="ttaq-composer-actions">
                         <div class="ttaq-composer-btns">
-                            <button type="button" class="ttaq-btn ttaq-btn-accent ttaq-btn-sm" id="ttaq_add_btn">+ 加入队列</button>
-                            <button type="button" class="ttaq-btn ttaq-btn-sm" id="ttaq_batch_add_btn">📑 按空行批量添加</button>
+                            <button type="button" class="ttaq-btn ttaq-btn-accent ttaq-btn-sm" id="ttaq_add_btn">+ 整段加入(1条)</button>
+                            <button type="button" class="ttaq-btn ttaq-btn-sm" id="ttaq_batch_add_btn">📑 按换行批量添加</button>
                         </div>
                         <span class="ttaq-hint">按会话独立保存</span>
                     </div>
@@ -755,13 +864,9 @@ function buildPanelDOM() {
                 </div>
                 <div class="ttaq-list" id="ttaq_list"></div>
 
-                <details class="ttaq-settings">
-                    <summary>⚙ 队列设置</summary>
+                <details class="ttaq-settings" open>
+                    <summary>⚙ 更多设置</summary>
                     <div class="ttaq-settings-body">
-                        <label class="ttaq-setting-row">
-                            <span>回复后等待间隔（秒）</span>
-                            <input type="number" id="ttaq_delay_input" min="0.5" max="60" step="0.5" />
-                        </label>
                         <label class="ttaq-setting-row">
                             <span>AI 报错或空回复时自动暂停</span>
                             <input type="checkbox" id="ttaq_pause_err_input" />
@@ -860,11 +965,11 @@ function buildPanelDOM() {
 
     ui.batchAddBtn.addEventListener('click', async () => {
         const raw = ui.composerInput.value;
-        const parts = raw.split(/\r?\n\s*\r?\n/).map((s) => s.trim()).filter(Boolean);
+        const parts = raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
         if (parts.length === 0) return;
         const count = await addQueueItems(parts);
         ui.composerInput.value = '';
-        showToast(`已批量拆分为 ${count} 条消息加入队列`);
+        showToast(`已按换行拆分为 ${count} 条消息加入队列`);
     });
 
     // Settings bindings
@@ -1150,9 +1255,18 @@ async function init() {
     tryMount();
 
     await loadQueueForCurrentChat();
-    bindSillyTavernEvents();
+
+    // Retry binding SillyTavern events in case getContext() initializes slightly later
+    let bindAttempts = 0;
+    const tryBindEvents = () => {
+        if (bindSillyTavernEvents() || bindAttempts >= 20) return;
+        bindAttempts += 1;
+        setTimeout(tryBindEvents, 500);
+    };
+    tryBindEvents();
+
     renderUI();
-    console.info(`[${EXT_NAMESPACE}] Auto-Send Queue extension loaded.`);
+    console.info(`[${EXT_NAMESPACE}] Auto-Send Queue v${EXT_VERSION} loaded.`);
 }
 
 if (document.readyState === 'loading') {

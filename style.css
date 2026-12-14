@@ -212,10 +212,37 @@
 .ttaq-controls {
     display: flex;
     flex-wrap: wrap;
+    align-items: center;
     gap: 8px;
     padding: 10px 14px;
     border-bottom: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.1));
     flex-shrink: 0;
+}
+
+.ttaq-inline-delay {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: auto;
+    padding: 4px 8px;
+    min-height: 36px;
+    border-radius: 8px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
+    background: rgba(255, 255, 255, 0.05);
+    font-size: 12.5px;
+    white-space: nowrap;
+}
+
+.ttaq-inline-delay input[type="number"] {
+    width: 54px;
+    padding: 3px 4px;
+    border-radius: 6px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.22));
+    background: rgba(0, 0, 0, 0.35);
+    color: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    text-align: center;
 }
 
 .ttaq-btn {
