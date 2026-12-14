@@ -124,28 +124,35 @@ function clampDelay(val) {
     return Math.min(60, Math.max(0.5, Math.round(num * 10) / 10));
 }
 
-function isCurrentlyGenerating() {
-    if (state.isGenerating) return true;
-    const ctx = getSTContext();
-    if (ctx?.streamingProcessor && !ctx.streamingProcessor.isFinished) {
-        return true;
-    }
+function isStopButtonVisible() {
     const stopBtn = document.getElementById('mes_stop');
-    if (stopBtn && !stopBtn.classList.contains('displayNone')) {
-        const style = window.getComputedStyle(stopBtn);
-        if (style.display !== 'none' && style.visibility !== 'hidden') {
-            return true;
-        }
-    }
-    return false;
+    if (!stopBtn || stopBtn.classList.contains('displayNone')) return false;
+    const style = window.getComputedStyle(stopBtn);
+    return style.display !== 'none' && style.visibility !== 'hidden';
 }
 
 function isSendButtonReady() {
     const sendBtn = document.getElementById('send_but');
-    if (!sendBtn) return false;
-    if (sendBtn.classList.contains('displayNone')) return false;
+    if (!sendBtn || sendBtn.classList.contains('displayNone')) return false;
     const style = window.getComputedStyle(sendBtn);
     return style.display !== 'none' && style.visibility !== 'hidden';
+}
+
+function isCurrentlyGenerating() {
+    // 1. Primary ground truth: #mes_stop is explicitly set to display:flex while generating
+    if (isStopButtonVisible()) {
+        return true;
+    }
+
+    // 2. If #send_but is visible and #mes_stop is hidden, the UI is definitely idle.
+    //    Auto-heal stale state.isGenerating in case a previous generation aborted silently.
+    if (isSendButtonReady()) {
+        state.isGenerating = false;
+        return false;
+    }
+
+    // 3. Fallback to event-tracked flag when send form is not mounted
+    return state.isGenerating;
 }
 
 function showToast(message, durationMs = 2400) {
@@ -440,7 +447,13 @@ async function dispatchNextQueuedMessage() {
     try {
         textarea.value = nextItem.text;
         textarea.dispatchEvent(new Event('input', { bubbles: true }));
-        sendBtn.click();
+        textarea.dispatchEvent(new Event('change', { bubbles: true }));
+        if (typeof window.$ === 'function') {
+            window.$('#send_textarea').val(nextItem.text).trigger('input');
+            window.$('#send_but').trigger('click');
+        } else {
+            sendBtn.click();
+        }
     } catch (err) {
         // Restore item on unexpected failure
         state.queue.unshift(nextItem);
