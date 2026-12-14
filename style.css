@@ -1,0 +1,483 @@
+/* TauriTavern / SillyTavern Auto-Send Queue Extension */
+
+/* Input bar action buttons */
+.ttaq-bar-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 34px;
+    height: 34px;
+    padding: 0 6px;
+    margin: 0 2px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--SmartThemeBodyColor, #e5e7eb);
+    cursor: pointer;
+    font-size: 16px;
+    line-height: 1;
+    transition: background-color 0.15s ease, color 0.15s ease, transform 0.1s ease;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+}
+
+.ttaq-bar-btn:hover,
+.ttaq-bar-btn:active {
+    background: rgba(255, 255, 255, 0.12);
+}
+
+.ttaq-bar-btn:active {
+    transform: scale(0.94);
+}
+
+.ttaq-bar-btn.ttaq-running {
+    color: #34d399;
+}
+
+.ttaq-bar-btn.ttaq-paused {
+    color: #fbbf24;
+}
+
+.ttaq-badge {
+    position: absolute;
+    top: 1px;
+    right: 0;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: #3b82f6;
+    color: #ffffff;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 16px;
+    text-align: center;
+    pointer-events: none;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+.ttaq-bar-btn.ttaq-running .ttaq-badge {
+    background: #10b981;
+}
+
+.ttaq-bar-btn.ttaq-paused .ttaq-badge {
+    background: #f59e0b;
+    color: #111827;
+}
+
+.ttaq-badge.ttaq-hidden {
+    display: none;
+}
+
+/* Floating fallback button when send form is unavailable */
+.ttaq-fab {
+    position: fixed;
+    right: 14px;
+    bottom: 74px;
+    z-index: 9990;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
+    background: var(--SmartThemeBlurTintColor, rgba(24, 24, 32, 0.92));
+    color: var(--SmartThemeBodyColor, #f3f4f6);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    font-size: 18px;
+    cursor: pointer;
+}
+
+/* Full-viewport modal overlay (follows TauriTavern Layout ABI v2) */
+.ttaq-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 9998;
+    display: none;
+    flex-direction: column;
+    justify-content: flex-end;
+    background: rgba(0, 0, 0, 0.58);
+    backdrop-filter: blur(3px);
+    -webkit-backdrop-filter: blur(3px);
+}
+
+.ttaq-overlay.ttaq-open {
+    display: flex;
+}
+
+.ttaq-panel {
+    width: 100%;
+    max-width: 680px;
+    height: 86%;
+    max-height: 100%;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    background: var(--SmartThemeBlurTintColor, #181a20);
+    color: var(--SmartThemeBodyColor, #f3f4f6);
+    border-top: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
+    border-radius: 16px 16px 0 0;
+    box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.45);
+    overflow: hidden;
+    font-size: 14px;
+}
+
+@media (min-width: 720px) {
+    .ttaq-overlay {
+        justify-content: center;
+        padding: 20px;
+    }
+    .ttaq-panel {
+        height: 80%;
+        border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.18));
+        border-radius: 14px;
+    }
+}
+
+/* Header */
+.ttaq-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
+    flex-shrink: 0;
+}
+
+.ttaq-title-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.ttaq-title {
+    font-size: 15px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.ttaq-status-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: rgba(255, 255, 255, 0.1);
+    color: #d1d5db;
+}
+
+.ttaq-status-pill.is-running {
+    background: rgba(16, 185, 129, 0.2);
+    color: #34d399;
+}
+
+.ttaq-status-pill.is-cooldown {
+    background: rgba(59, 130, 246, 0.22);
+    color: #60a5fa;
+}
+
+.ttaq-status-pill.is-paused {
+    background: rgba(245, 158, 11, 0.22);
+    color: #fbbf24;
+}
+
+.ttaq-subtitle {
+    font-size: 12px;
+    opacity: 0.78;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ttaq-close-btn {
+    width: 36px;
+    height: 36px;
+    border: none;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.08);
+    color: inherit;
+    font-size: 18px;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+/* Control bar */
+.ttaq-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.1));
+    flex-shrink: 0;
+}
+
+.ttaq-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 38px;
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
+    background: rgba(255, 255, 255, 0.07);
+    color: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 0.15s ease, background-color 0.15s ease;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.ttaq-btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+}
+
+.ttaq-btn-primary {
+    background: #10b981;
+    border-color: #10b981;
+    color: #06281e;
+}
+
+.ttaq-btn-warn {
+    background: #f59e0b;
+    border-color: #f59e0b;
+    color: #1f1603;
+}
+
+.ttaq-btn-accent {
+    background: #3b82f6;
+    border-color: #3b82f6;
+    color: #ffffff;
+}
+
+.ttaq-btn-danger {
+    background: rgba(239, 68, 68, 0.16);
+    border-color: rgba(239, 68, 68, 0.4);
+    color: #fca5a5;
+}
+
+.ttaq-btn-sm {
+    min-height: 30px;
+    padding: 4px 8px;
+    font-size: 12px;
+}
+
+/* Scrollable body */
+.ttaq-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px 14px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    -webkit-overflow-scrolling: touch;
+}
+
+/* Composer box */
+.ttaq-composer {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
+}
+
+.ttaq-textarea {
+    width: 100%;
+    min-height: 76px;
+    max-height: 180px;
+    resize: vertical;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
+    background: rgba(0, 0, 0, 0.28);
+    color: inherit;
+    font-family: inherit;
+    font-size: 14px;
+    line-height: 1.45;
+    box-sizing: border-box;
+}
+
+.ttaq-textarea:focus {
+    outline: none;
+    border-color: #3b82f6;
+}
+
+.ttaq-composer-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.ttaq-composer-btns {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.ttaq-hint {
+    font-size: 11px;
+    opacity: 0.7;
+}
+
+/* Queue list */
+.ttaq-list-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+    font-weight: 600;
+    opacity: 0.9;
+}
+
+.ttaq-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.ttaq-empty {
+    text-align: center;
+    padding: 22px 12px;
+    border-radius: 10px;
+    border: 1px dashed var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.18));
+    opacity: 0.72;
+    font-size: 13px;
+    line-height: 1.6;
+}
+
+.ttaq-item {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
+}
+
+.ttaq-item:first-child {
+    border-color: rgba(59, 130, 246, 0.45);
+}
+
+.ttaq-item-top {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+}
+
+.ttaq-item-index {
+    flex-shrink: 0;
+    min-width: 24px;
+    height: 24px;
+    padding: 0 6px;
+    border-radius: 6px;
+    background: rgba(59, 130, 246, 0.2);
+    color: #93c5fd;
+    font-size: 12px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.ttaq-item-text {
+    flex: 1;
+    min-width: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.45;
+    font-size: 13.5px;
+}
+
+.ttaq-item-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    justify-content: flex-end;
+}
+
+/* Settings collapsible */
+.ttaq-settings {
+    border-radius: 10px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
+    background: rgba(255, 255, 255, 0.03);
+    overflow: hidden;
+}
+
+.ttaq-settings summary {
+    padding: 10px 12px;
+    font-weight: 600;
+    cursor: pointer;
+    user-select: none;
+}
+
+.ttaq-settings-body {
+    padding: 4px 12px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.ttaq-setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 13px;
+}
+
+.ttaq-setting-row input[type="number"] {
+    width: 76px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
+    background: rgba(0, 0, 0, 0.3);
+    color: inherit;
+    text-align: center;
+}
+
+.ttaq-setting-row input[type="checkbox"] {
+    width: 18px;
+    height: 18px;
+    accent-color: #10b981;
+}
+
+/* Toast notification */
+.ttaq-toast {
+    position: fixed;
+    left: 50%;
+    bottom: 84px;
+    transform: translateX(-50%) translateY(12px);
+    z-index: 10000;
+    max-width: calc(100vw - 32px);
+    padding: 9px 14px;
+    border-radius: 999px;
+    background: rgba(17, 24, 39, 0.94);
+    color: #f9fafb;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+    font-size: 13px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+.ttaq-toast.ttaq-show {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+}
