@@ -10,7 +10,7 @@
  */
 
 const EXT_NAMESPACE = 'tt-auto-send-queue';
-const EXT_VERSION = '1.0.3';
+const EXT_VERSION = '1.0.4';
 const SETTINGS_STORAGE_KEY = `${EXT_NAMESPACE}:settings:v1`;
 const FALLBACK_QUEUE_PREFIX = `${EXT_NAMESPACE}:queue:`;
 
@@ -19,12 +19,27 @@ const DEFAULT_SETTINGS = {
     pauseOnError: true,
     notifyOnComplete: true,
     keepAwake: true,
+    customErrorKeywords: '',
 };
+
+const BUILTIN_ERROR_PATTERNS = [
+    /^\s*\[API\s*错误\]/im,
+    /^\s*\[API\s*Error\]/im,
+    /^\s*\[(错误|Error|网络错误|请求失败)\]/im,
+    /响应读取中断/,
+    /网络连接可能不稳定/,
+    /目标服务提前断开了连接/,
+    /请检查网络连接[、,，]?VPN/,
+    /^(API\s*Error|Request\s*failed|Network\s*Error)\s*[:：]/im,
+    /HTTP\s*(401|402|403|429|500|502|503|504)\b/i,
+    /\b(ECONNRESET|ETIMEDOUT|ECONNREFUSED|Failed to fetch|NetworkError)\b/i,
+];
 
 const state = {
     /** @type {'idle' | 'running' | 'cooldown' | 'paused'} */
     status: 'idle',
     pauseReason: '',
+    pausedByError: false,
     /** @type {Array<{ id: string, text: string, createdAt: number }>} */
     queue: [],
     editingId: null,
@@ -67,6 +82,7 @@ const ui = {
     pauseOnErrorInput: null,
     notifyInput: null,
     keepAwakeInput: null,
+    customKeywordsInput: null,
     toastEl: null,
     toastTimer: null,
 };
@@ -306,6 +322,49 @@ async function releaseWakeLock() {
     }
 }
 
+function triggerErrorNotice(reason) {
+    showToast(`⚠ 检测到报错，队列已暂停：${reason}`, 5000);
+
+    try {
+        if (typeof window.toastr?.error === 'function') {
+            window.toastr.error(reason, '自动发送队列已暂停', { timeOut: 6000 });
+        }
+    } catch {
+        // Ignore
+    }
+
+    if (!state.settings.notifyOnComplete) return;
+
+    try {
+        if (typeof navigator.vibrate === 'function') {
+            navigator.vibrate([240, 100, 240, 100, 380]);
+        }
+    } catch {
+        // Ignore
+    }
+
+    try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const now = ctx.currentTime;
+        [0, 0.22].forEach((offset, i) => {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'triangle';
+            osc.frequency.setValueAtTime(i === 0 ? 440 : 330, now + offset);
+            gain.gain.setValueAtTime(0.12, now + offset);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.18);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(now + offset);
+            osc.stop(now + offset + 0.19);
+        });
+    } catch {
+        // Ignore autoplay restrictions
+    }
+}
+
 function triggerCompletionNotice() {
     showToast('队列消息已全部发送并回复完成');
     if (!state.settings.notifyOnComplete) return;
@@ -422,6 +481,15 @@ function handleGenerationFinished(_source) {
             return;
         }
 
+        // Safety check before sending the next item (also check even if queue is now empty so user gets error alert)
+        if (state.settings.pauseOnError) {
+            const check = verifyLastAssistantReply();
+            if (!check.ok) {
+                setPaused(check.reason, { isError: true });
+                return;
+            }
+        }
+
         // All queued items have been sent and the final AI reply just finished
         if (state.queue.length === 0) {
             const hadSent = state.sentInRunCount > 0;
@@ -432,29 +500,24 @@ function handleGenerationFinished(_source) {
             return;
         }
 
-        // Safety check before sending the next item
-        if (state.settings.pauseOnError) {
-            const check = verifyLastAssistantReply();
-            if (!check.ok) {
-                setPaused(check.reason);
-                return;
-            }
-        }
-
         scheduleNextAfterCooldown();
     }, 350);
 }
 
-function setPaused(reason) {
+function setPaused(reason, options = {}) {
+    const isError = Boolean(options?.isError);
     clearCooldownTimers();
     stopRunHeartbeat();
     state.sawGeneratingThisTurn = false;
     state.turnFinishPending = false;
-    state.status = state.queue.length > 0 ? 'paused' : 'idle';
+    state.status = state.queue.length > 0 || isError ? 'paused' : 'idle';
     state.pauseReason = reason || '';
+    state.pausedByError = isError;
     releaseWakeLock();
     renderUI();
-    if (reason) {
+    if (isError) {
+        triggerErrorNotice(reason || 'AI 回复异常');
+    } else if (reason) {
         showToast(`队列已暂停：${reason}`, 3200);
     }
 }
@@ -466,6 +529,7 @@ function setIdle() {
     state.turnFinishPending = false;
     state.status = 'idle';
     state.pauseReason = '';
+    state.pausedByError = false;
     state.sentInRunCount = 0;
     releaseWakeLock();
     renderUI();
@@ -479,6 +543,7 @@ function startQueue() {
     clearCooldownTimers();
     state.status = 'running';
     state.pauseReason = '';
+    state.pausedByError = false;
     state.stoppedByUser = false;
     state.turnFinishPending = false;
     requestWakeLock();
@@ -603,6 +668,30 @@ async function dispatchNextQueuedMessage() {
     }
 }
 
+function detectErrorInReplyText(text) {
+    for (const pattern of BUILTIN_ERROR_PATTERNS) {
+        if (pattern.test(text)) {
+            const firstLine = text.split(/\r?\n/).find((l) => l.trim())?.trim() || 'API 报错';
+            return firstLine.length > 60 ? `${firstLine.slice(0, 60)}…` : firstLine;
+        }
+    }
+
+    const customRaw = state.settings.customErrorKeywords || '';
+    if (customRaw.trim()) {
+        const keywords = customRaw
+            .split(/[,，\r\n]+/)
+            .map((k) => k.trim())
+            .filter(Boolean);
+        for (const kw of keywords) {
+            if (text.includes(kw)) {
+                return `回复包含报错关键词「${kw}」`;
+            }
+        }
+    }
+
+    return null;
+}
+
 function verifyLastAssistantReply() {
     const ctx = getSTContext();
     const chat = ctx?.chat;
@@ -616,10 +705,22 @@ function verifyLastAssistantReply() {
     if (last.is_user) {
         return { ok: false, reason: 'AI 未返回回复（可能是接口报错或超时）' };
     }
+    if (last.is_system) {
+        return { ok: false, reason: '最新消息为系统提示/报错，已自动暂停' };
+    }
+    if (last.extra?.error || last.extra?.api_error) {
+        return { ok: false, reason: '检测到接口错误标记，已自动暂停' };
+    }
     const text = typeof last.mes === 'string' ? last.mes.trim() : '';
     if (!text) {
         return { ok: false, reason: 'AI 返回了空内容' };
     }
+
+    const errorHit = detectErrorInReplyText(text);
+    if (errorHit) {
+        return { ok: false, reason: errorHit };
+    }
+
     return { ok: true, reason: '' };
 }
 
@@ -872,12 +973,16 @@ function buildPanelDOM() {
                             <input type="checkbox" id="ttaq_pause_err_input" />
                         </label>
                         <label class="ttaq-setting-row">
-                            <span>全部发完后震动 / 提示音提醒</span>
+                            <span>全部发完 / 报错暂停时震动与提示音</span>
                             <input type="checkbox" id="ttaq_notify_input" />
                         </label>
                         <label class="ttaq-setting-row">
                             <span>运行中尝试保持屏幕常亮 (WakeLock)</span>
                             <input type="checkbox" id="ttaq_wakelock_input" />
+                        </label>
+                        <label class="ttaq-setting-col">
+                            <span>自定义报错暂停词（逗号分隔，内置已含 [API 错误] 等）</span>
+                            <input type="text" id="ttaq_custom_keywords_input" placeholder="例如：余额不足, 请求过多, overloaded" />
                         </label>
                     </div>
                 </details>
@@ -920,6 +1025,7 @@ function buildPanelDOM() {
     ui.pauseOnErrorInput = overlay.querySelector('#ttaq_pause_err_input');
     ui.notifyInput = overlay.querySelector('#ttaq_notify_input');
     ui.keepAwakeInput = overlay.querySelector('#ttaq_wakelock_input');
+    ui.customKeywordsInput = overlay.querySelector('#ttaq_custom_keywords_input');
 
     // Panel events
     overlay.addEventListener('click', (e) => {
@@ -977,6 +1083,7 @@ function buildPanelDOM() {
     ui.pauseOnErrorInput.checked = state.settings.pauseOnError;
     ui.notifyInput.checked = state.settings.notifyOnComplete;
     ui.keepAwakeInput.checked = state.settings.keepAwake;
+    ui.customKeywordsInput.value = state.settings.customErrorKeywords || '';
 
     ui.delayInput.addEventListener('change', () => {
         state.settings.delaySeconds = clampDelay(ui.delayInput.value);
@@ -999,6 +1106,10 @@ function buildPanelDOM() {
         } else if (state.status === 'running' || state.status === 'cooldown') {
             requestWakeLock();
         }
+    });
+    ui.customKeywordsInput.addEventListener('change', () => {
+        state.settings.customErrorKeywords = ui.customKeywordsInput.value.trim();
+        saveSettings();
     });
 }
 
@@ -1069,12 +1180,13 @@ function renderStatusOnly() {
 
     if (ui.openBtn) {
         ui.openBtn.classList.toggle('ttaq-running', state.status === 'running' || state.status === 'cooldown');
-        ui.openBtn.classList.toggle('ttaq-paused', state.status === 'paused');
+        ui.openBtn.classList.toggle('ttaq-paused', state.status === 'paused' && !state.pausedByError);
+        ui.openBtn.classList.toggle('ttaq-error', state.status === 'paused' && state.pausedByError);
     }
 
     if (!ui.statusPill || !ui.subtitle) return;
 
-    ui.statusPill.classList.remove('is-running', 'is-cooldown', 'is-paused');
+    ui.statusPill.classList.remove('is-running', 'is-cooldown', 'is-paused', 'is-error');
 
     if (state.status === 'running') {
         ui.statusPill.textContent = isCurrentlyGenerating() ? '等待回复' : '运行中';
@@ -1088,8 +1200,8 @@ function renderStatusOnly() {
         ui.statusPill.classList.add('is-cooldown');
         ui.subtitle.textContent = `缓冲倒计时 ${remainSec} 秒，点击暂停可取消本次发送`;
     } else if (state.status === 'paused') {
-        ui.statusPill.textContent = '已暂停';
-        ui.statusPill.classList.add('is-paused');
+        ui.statusPill.textContent = state.pausedByError ? '报错暂停' : '已暂停';
+        ui.statusPill.classList.add(state.pausedByError ? 'is-error' : 'is-paused');
         ui.subtitle.textContent = state.pauseReason || `队列已暂停（剩余 ${count} 条）`;
     } else {
         ui.statusPill.textContent = '空闲';

@@ -39,6 +39,10 @@
     color: #fbbf24;
 }
 
+.ttaq-bar-btn.ttaq-error {
+    color: #f87171;
+}
+
 .ttaq-badge {
     position: absolute;
     top: 1px;
@@ -64,6 +68,11 @@
 .ttaq-bar-btn.ttaq-paused .ttaq-badge {
     background: #f59e0b;
     color: #111827;
+}
+
+.ttaq-bar-btn.ttaq-error .ttaq-badge {
+    background: #ef4444;
+    color: #ffffff;
 }
 
 .ttaq-badge.ttaq-hidden {
@@ -186,6 +195,11 @@
 .ttaq-status-pill.is-paused {
     background: rgba(245, 158, 11, 0.22);
     color: #fbbf24;
+}
+
+.ttaq-status-pill.is-error {
+    background: rgba(239, 68, 68, 0.24);
+    color: #fca5a5;
 }
 
 .ttaq-subtitle {
@@ -482,6 +496,24 @@
     width: 18px;
     height: 18px;
     accent-color: #10b981;
+}
+
+.ttaq-setting-col {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12.5px;
+}
+
+.ttaq-setting-col input[type="text"] {
+    width: 100%;
+    padding: 7px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
+    background: rgba(0, 0, 0, 0.3);
+    color: inherit;
+    font-size: 13px;
+    box-sizing: border-box;
 }
 
 /* Toast notification */
