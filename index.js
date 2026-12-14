@@ -10,6 +10,7 @@
  */
 
 const EXT_NAMESPACE = 'tt-auto-send-queue';
+const EXT_VERSION = '1.0.2';
 const SETTINGS_STORAGE_KEY = `${EXT_NAMESPACE}:settings:v1`;
 const FALLBACK_QUEUE_PREFIX = `${EXT_NAMESPACE}:queue:`;
 
@@ -29,6 +30,8 @@ const state = {
     editingId: null,
     isGenerating: false,
     stoppedByUser: false,
+    dispatchSawActivity: false,
+    dispatchWatchdogId: null,
     sentInRunCount: 0,
     cooldownEndAt: 0,
     cooldownTimerId: null,
@@ -131,27 +134,25 @@ function isStopButtonVisible() {
     return style.display !== 'none' && style.visibility !== 'hidden';
 }
 
-function isSendButtonReady() {
-    const sendBtn = document.getElementById('send_but');
-    if (!sendBtn || sendBtn.classList.contains('displayNone')) return false;
-    const style = window.getComputedStyle(sendBtn);
-    return style.display !== 'none' && style.visibility !== 'hidden';
-}
-
 function isCurrentlyGenerating() {
-    // 1. Primary ground truth: #mes_stop is explicitly set to display:flex while generating
-    if (isStopButtonVisible()) {
+    // 1. Official TauriTavern / SillyTavern body flag (set in deactivateSendButtons, deleted in activateSendButtons)
+    if (document.body?.dataset?.generating === 'true') {
         return true;
     }
 
-    // 2. If #send_but is visible and #mes_stop is hidden, the UI is definitely idle.
-    //    Auto-heal stale state.isGenerating in case a previous generation aborted silently.
-    if (isSendButtonReady()) {
+    // 2. #mes_stop is explicitly switched to display:flex while generating and display:none when idle
+    const stopBtn = document.getElementById('mes_stop');
+    if (stopBtn) {
+        if (isStopButtonVisible()) {
+            return true;
+        }
+        // #mes_stop exists and is hidden, and body.dataset.generating is not 'true' => definitely idle.
+        // Note: do NOT check #send_but visibility here because #send_but has .displayNone whenever #send_textarea is empty!
         state.isGenerating = false;
         return false;
     }
 
-    // 3. Fallback to event-tracked flag when send form is not mounted
+    // 3. Fallback when send form is not mounted
     return state.isGenerating;
 }
 
@@ -347,6 +348,10 @@ function clearCooldownTimers() {
         clearInterval(state.cooldownTickId);
         state.cooldownTickId = null;
     }
+    if (state.dispatchWatchdogId !== null) {
+        clearTimeout(state.dispatchWatchdogId);
+        state.dispatchWatchdogId = null;
+    }
     state.cooldownEndAt = 0;
 }
 
@@ -424,7 +429,7 @@ async function dispatchNextQueuedMessage() {
         return;
     }
 
-    if (isCurrentlyGenerating() || !isSendButtonReady()) {
+    if (isCurrentlyGenerating()) {
         // Still busy; stay in running state and wait for GENERATION_ENDED
         renderUI();
         return;
@@ -439,6 +444,7 @@ async function dispatchNextQueuedMessage() {
 
     const nextItem = state.queue.shift();
     state.sentInRunCount += 1;
+    state.dispatchSawActivity = false;
     await saveQueueForCurrentChat();
     renderUI();
 
@@ -457,10 +463,32 @@ async function dispatchNextQueuedMessage() {
     } catch (err) {
         // Restore item on unexpected failure
         state.queue.unshift(nextItem);
+        state.sentInRunCount = Math.max(0, state.sentInRunCount - 1);
         await saveQueueForCurrentChat();
         setPaused(`触发发送失败: ${err?.message || err}`);
         return;
     }
+
+    // Watchdog: if sending failed to trigger (e.g. API disconnected or no active chat), restore and pause
+    if (state.dispatchWatchdogId !== null) {
+        clearTimeout(state.dispatchWatchdogId);
+    }
+    state.dispatchWatchdogId = setTimeout(async () => {
+        state.dispatchWatchdogId = null;
+        if (state.status !== 'running') return;
+        if (state.dispatchSawActivity || isCurrentlyGenerating()) return;
+
+        // Nothing started after 2s — restore the item so it's never lost
+        const ta = document.getElementById('send_textarea');
+        if (ta && ta.value === nextItem.text) {
+            ta.value = prevDraft;
+            ta.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        state.queue.unshift(nextItem);
+        state.sentInRunCount = Math.max(0, state.sentInRunCount - 1);
+        await saveQueueForCurrentChat();
+        setPaused('未能触发发送，请确认已打开对话并连接 API');
+    }, 2000);
 
     // Restore user's unsent draft if SillyTavern cleared the input after sending
     if (prevDraft) {
@@ -507,9 +535,14 @@ function bindSillyTavernEvents() {
         return;
     }
 
+    eventSource.on(eventTypes.MESSAGE_SENT, () => {
+        state.dispatchSawActivity = true;
+    });
+
     eventSource.on(eventTypes.GENERATION_STARTED, () => {
         state.isGenerating = true;
         state.stoppedByUser = false;
+        state.dispatchSawActivity = true;
         if (state.status === 'cooldown') {
             clearCooldownTimers();
             state.status = 'running';
@@ -686,7 +719,7 @@ function buildPanelDOM() {
             <div class="ttaq-header">
                 <div class="ttaq-title-wrap">
                     <div class="ttaq-title">
-                        <span>自动发送队列</span>
+                        <span>自动发送队列 <small style="opacity:0.6;font-weight:400;">v${EXT_VERSION}</small></span>
                         <span class="ttaq-status-pill" id="ttaq_status_pill">空闲</span>
                     </div>
                     <div class="ttaq-subtitle" id="ttaq_subtitle">AI 回复完成后将自动发送下一条</div>
