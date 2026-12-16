@@ -2,47 +2,51 @@
  * Auto-Send Queue (自动发送队列) for TauriTavern (Android / Desktop) & SillyTavern
  *
  * Features:
- * - Pre-compose multiple messages (single or batch-split by blank lines)
+ * - Pre-compose multiple messages (single, batch-split by newline, or 1-tap from saved presets)
  * - Auto-sends the next queued message after AI finishes replying
- * - Safety circuit-breakers: auto-pause on manual stop, empty/failed AI reply, or chat switch
- * - Per-chat persistence via TauriTavern `api.chat.current.handle().store` (fallback: localStorage)
- * - Mobile-first UI compatible with TauriTavern Layout ABI v2
+ * - Fully customizable error detection rules + safety circuit-breakers
+ * - Saved Common Messages (常用消息) with 1-tap enqueue
+ * - Per-chat queue persistence via TauriTavern `api.chat.current.handle().store` (fallback: localStorage)
+ * - Tabbed mobile-first UI (prevents long queues from pushing/occluding controls)
  */
 
 const EXT_NAMESPACE = 'tt-auto-send-queue';
-const EXT_VERSION = '1.0.4';
+const EXT_VERSION = '1.1.0';
 const SETTINGS_STORAGE_KEY = `${EXT_NAMESPACE}:settings:v1`;
+const PRESETS_STORAGE_KEY = `${EXT_NAMESPACE}:presets:v1`;
 const FALLBACK_QUEUE_PREFIX = `${EXT_NAMESPACE}:queue:`;
+
+const DEFAULT_ERROR_RULES = [
+    '[API 错误]',
+    '[API Error]',
+    '响应读取中断：网络连接可能不稳定',
+    '目标服务提前断开了连接',
+    'Failed to fetch',
+].join('\n');
 
 const DEFAULT_SETTINGS = {
     delaySeconds: 2.5,
     pauseOnError: true,
+    checkEmptyReply: true,
+    checkSystemErrorFlag: true,
+    errorRulesText: DEFAULT_ERROR_RULES,
     notifyOnComplete: true,
     keepAwake: true,
-    customErrorKeywords: '',
 };
-
-const BUILTIN_ERROR_PATTERNS = [
-    /^\s*\[API\s*错误\]/im,
-    /^\s*\[API\s*Error\]/im,
-    /^\s*\[(错误|Error|网络错误|请求失败)\]/im,
-    /响应读取中断/,
-    /网络连接可能不稳定/,
-    /目标服务提前断开了连接/,
-    /请检查网络连接[、,，]?VPN/,
-    /^(API\s*Error|Request\s*failed|Network\s*Error)\s*[:：]/im,
-    /HTTP\s*(401|402|403|429|500|502|503|504)\b/i,
-    /\b(ECONNRESET|ETIMEDOUT|ECONNREFUSED|Failed to fetch|NetworkError)\b/i,
-];
 
 const state = {
     /** @type {'idle' | 'running' | 'cooldown' | 'paused'} */
     status: 'idle',
     pauseReason: '',
     pausedByError: false,
+    /** @type {'queue' | 'presets' | 'settings'} */
+    activeTab: 'queue',
     /** @type {Array<{ id: string, text: string, createdAt: number }>} */
     queue: [],
+    /** @type {Array<{ id: string, label: string, text: string, createdAt: number }>} */
+    presets: [],
     editingId: null,
+    editingPresetId: null,
     isGenerating: false,
     stoppedByUser: false,
     dispatchSawActivity: false,
@@ -73,16 +77,33 @@ const ui = {
     toggleRunBtn: null,
     sendNowBtn: null,
     clearBtn: null,
+    delayInput: null,
+    tabBtns: {},
+    tabPanes: {},
+    // Queue tab
+    quickChipsWrap: null,
+    quickChipsEl: null,
     composerInput: null,
     addBtn: null,
     batchAddBtn: null,
+    saveAsPresetBtn: null,
     listCount: null,
     listEl: null,
-    delayInput: null,
+    // Presets tab
+    presetLabelInput: null,
+    presetTextInput: null,
+    presetAddBtn: null,
+    presetListCount: null,
+    presetListEl: null,
+    // Settings tab
     pauseOnErrorInput: null,
+    checkEmptyInput: null,
+    checkSysFlagInput: null,
+    errorRulesInput: null,
+    resetRulesBtn: null,
     notifyInput: null,
     keepAwakeInput: null,
-    customKeywordsInput: null,
+    // Toast
     toastEl: null,
     toastTimer: null,
 };
@@ -147,6 +168,13 @@ function clampDelay(val) {
     return Math.min(60, Math.max(0.5, Math.round(num * 10) / 10));
 }
 
+function summarizeLabel(label, text, maxLen = 18) {
+    const cleanLabel = (label || '').trim();
+    if (cleanLabel) return cleanLabel;
+    const singleLine = (text || '').replace(/\s+/g, ' ').trim();
+    return singleLine.length > maxLen ? `${singleLine.slice(0, maxLen)}…` : singleLine;
+}
+
 function isStopButtonVisible() {
     const stopBtn = document.getElementById('mes_stop');
     if (!stopBtn || stopBtn.classList.contains('displayNone')) return false;
@@ -155,24 +183,19 @@ function isStopButtonVisible() {
 }
 
 function isCurrentlyGenerating() {
-    // 1. Official TauriTavern / SillyTavern body flag (set in deactivateSendButtons, deleted in activateSendButtons)
     if (document.body?.dataset?.generating === 'true') {
         return true;
     }
 
-    // 2. #mes_stop is explicitly switched to display:flex while generating and display:none when idle
     const stopBtn = document.getElementById('mes_stop');
     if (stopBtn) {
         if (isStopButtonVisible()) {
             return true;
         }
-        // #mes_stop exists and is hidden, and body.dataset.generating is not 'true' => definitely idle.
-        // Note: do NOT check #send_but visibility here because #send_but has .displayNone whenever #send_textarea is empty!
         state.isGenerating = false;
         return false;
     }
 
-    // 3. Fallback when send form is not mounted
     return state.isGenerating;
 }
 
@@ -187,7 +210,7 @@ function showToast(message, durationMs = 2400) {
 }
 
 // ---------------------------------------------------------------------------
-// Settings & Per-Chat Queue Persistence
+// Settings, Presets & Per-Chat Queue Persistence
 // ---------------------------------------------------------------------------
 
 function loadSettings() {
@@ -195,10 +218,31 @@ function loadSettings() {
         const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
         if (raw) {
             const parsed = JSON.parse(raw);
+            let errorRulesText =
+                typeof parsed.errorRulesText === 'string'
+                    ? parsed.errorRulesText
+                    : DEFAULT_ERROR_RULES;
+
+            // Migrate legacy v1.0.4 customErrorKeywords if present
+            if (
+                typeof parsed.errorRulesText !== 'string' &&
+                typeof parsed.customErrorKeywords === 'string' &&
+                parsed.customErrorKeywords.trim()
+            ) {
+                const extra = parsed.customErrorKeywords
+                    .split(/[,，\r\n]+/)
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                if (extra.length > 0) {
+                    errorRulesText = `${DEFAULT_ERROR_RULES}\n${extra.join('\n')}`;
+                }
+            }
+
             state.settings = {
                 ...DEFAULT_SETTINGS,
                 ...parsed,
                 delaySeconds: clampDelay(parsed.delaySeconds),
+                errorRulesText,
             };
         }
     } catch (err) {
@@ -214,12 +258,43 @@ function saveSettings() {
     }
 }
 
+function loadPresets() {
+    try {
+        const raw = localStorage.getItem(PRESETS_STORAGE_KEY);
+        if (!raw) {
+            state.presets = [];
+            return;
+        }
+        const parsed = JSON.parse(raw);
+        state.presets = Array.isArray(parsed)
+            ? parsed
+                  .filter((x) => x && typeof x.text === 'string' && x.text.trim().length > 0)
+                  .map((x) => ({
+                      id: typeof x.id === 'string' ? x.id : genId(),
+                      label: typeof x.label === 'string' ? x.label.trim() : '',
+                      text: x.text,
+                      createdAt: typeof x.createdAt === 'number' ? x.createdAt : Date.now(),
+                  }))
+            : [];
+    } catch (err) {
+        console.warn(`[${EXT_NAMESPACE}] Failed to load presets:`, err);
+        state.presets = [];
+    }
+}
+
+function savePresets() {
+    try {
+        localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(state.presets));
+    } catch (err) {
+        console.warn(`[${EXT_NAMESPACE}] Failed to save presets:`, err);
+    }
+}
+
 async function loadQueueForCurrentChat() {
     const chatKey = getCurrentChatKey();
     state.currentChatKey = chatKey;
     let items = null;
 
-    // Prefer TauriTavern native per-chat KV store
     const ttChat = getTTChatApi();
     if (ttChat?.current?.handle) {
         try {
@@ -234,7 +309,7 @@ async function loadQueueForCurrentChat() {
                 }
             }
         } catch {
-            // May fail if no chat is currently open; fallback to localStorage
+            // Fallback to localStorage
         }
     }
 
@@ -269,7 +344,6 @@ async function saveQueueForCurrentChat() {
         createdAt: x.createdAt,
     }));
 
-    // Always write localStorage mirror as fast backup
     try {
         localStorage.setItem(FALLBACK_QUEUE_PREFIX + chatKey, JSON.stringify(payload));
     } catch {
@@ -294,7 +368,7 @@ async function saveQueueForCurrentChat() {
 }
 
 // ---------------------------------------------------------------------------
-// WakeLock & Completion Notification
+// WakeLock & Notifications
 // ---------------------------------------------------------------------------
 
 async function requestWakeLock() {
@@ -307,7 +381,7 @@ async function requestWakeLock() {
             state.wakeLock = null;
         });
     } catch {
-        // WebView or OS may deny wakeLock; safe to ignore
+        // Safe to ignore
     }
 }
 
@@ -438,7 +512,6 @@ function startRunHeartbeat() {
             state.dispatchSawActivity = true;
             return;
         }
-        // Transitioned from generating -> idle, but GENERATION_ENDED event didn't trigger yet
         if (state.sawGeneratingThisTurn && !state.turnFinishPending) {
             handleGenerationFinished('heartbeat');
         }
@@ -466,22 +539,18 @@ function handleGenerationFinished(_source) {
         return;
     }
 
-    // Deduplicate multiple finish signals (GENERATION_ENDED + MutationObserver + heartbeat)
     if (state.turnFinishPending) return;
     state.turnFinishPending = true;
     state.sawGeneratingThisTurn = false;
 
-    // Brief 350ms settle so ctx.chat finishes appending the assistant message before validation
     setTimeout(() => {
         state.turnFinishPending = false;
         if (state.status !== 'running') return;
         if (isCurrentlyGenerating()) {
-            // A new generation already started
             state.sawGeneratingThisTurn = true;
             return;
         }
 
-        // Safety check before sending the next item (also check even if queue is now empty so user gets error alert)
         if (state.settings.pauseOnError) {
             const check = verifyLastAssistantReply();
             if (!check.ok) {
@@ -490,7 +559,6 @@ function handleGenerationFinished(_source) {
             }
         }
 
-        // All queued items have been sent and the final AI reply just finished
         if (state.queue.length === 0) {
             const hadSent = state.sentInRunCount > 0;
             setIdle();
@@ -594,7 +662,6 @@ async function dispatchNextQueuedMessage() {
     }
 
     if (isCurrentlyGenerating()) {
-        // Still busy; stay in running state and wait for GENERATION_ENDED
         renderUI();
         return;
     }
@@ -614,7 +681,6 @@ async function dispatchNextQueuedMessage() {
     await saveQueueForCurrentChat();
     renderUI();
 
-    // Preserve whatever the user may be drafting in the main textarea
     const prevDraft = textarea.value;
     try {
         textarea.value = nextItem.text;
@@ -627,7 +693,6 @@ async function dispatchNextQueuedMessage() {
             sendBtn.click();
         }
     } catch (err) {
-        // Restore item on unexpected failure
         state.queue.unshift(nextItem);
         state.sentInRunCount = Math.max(0, state.sentInRunCount - 1);
         await saveQueueForCurrentChat();
@@ -635,7 +700,6 @@ async function dispatchNextQueuedMessage() {
         return;
     }
 
-    // Watchdog: if sending failed to trigger (e.g. API disconnected or no active chat), restore and pause
     if (state.dispatchWatchdogId !== null) {
         clearTimeout(state.dispatchWatchdogId);
     }
@@ -644,7 +708,6 @@ async function dispatchNextQueuedMessage() {
         if (state.status !== 'running') return;
         if (state.dispatchSawActivity || isCurrentlyGenerating()) return;
 
-        // Nothing started after 2s — restore the item so it's never lost
         const ta = document.getElementById('send_textarea');
         if (ta && ta.value === nextItem.text) {
             ta.value = prevDraft;
@@ -656,7 +719,6 @@ async function dispatchNextQueuedMessage() {
         setPaused('未能触发发送，请确认已打开对话并连接 API');
     }, 2000);
 
-    // Restore user's unsent draft if SillyTavern cleared the input after sending
     if (prevDraft) {
         setTimeout(() => {
             const ta = document.getElementById('send_textarea');
@@ -668,27 +730,45 @@ async function dispatchNextQueuedMessage() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Customizable Error Detection
+// ---------------------------------------------------------------------------
+
+function parseRuleLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) {
+        return null;
+    }
+    // Support /pattern/flags syntax for power users
+    const regexMatch = /^\/(.+)\/([gimsuy]*)$/.exec(trimmed);
+    if (regexMatch) {
+        try {
+            return { raw: trimmed, regex: new RegExp(regexMatch[1], regexMatch[2]) };
+        } catch {
+            // Invalid regex falls back to literal string match
+        }
+    }
+    return { raw: trimmed, literal: trimmed };
+}
+
 function detectErrorInReplyText(text) {
-    for (const pattern of BUILTIN_ERROR_PATTERNS) {
-        if (pattern.test(text)) {
-            const firstLine = text.split(/\r?\n/).find((l) => l.trim())?.trim() || 'API 报错';
-            return firstLine.length > 60 ? `${firstLine.slice(0, 60)}…` : firstLine;
-        }
-    }
+    const rulesRaw = typeof state.settings.errorRulesText === 'string'
+        ? state.settings.errorRulesText
+        : '';
+    if (!rulesRaw.trim()) return null;
 
-    const customRaw = state.settings.customErrorKeywords || '';
-    if (customRaw.trim()) {
-        const keywords = customRaw
-            .split(/[,，\r\n]+/)
-            .map((k) => k.trim())
-            .filter(Boolean);
-        for (const kw of keywords) {
-            if (text.includes(kw)) {
-                return `回复包含报错关键词「${kw}」`;
+    const lines = rulesRaw.split(/\r?\n/);
+    for (const line of lines) {
+        const rule = parseRuleLine(line);
+        if (!rule) continue;
+        if (rule.regex) {
+            if (rule.regex.test(text)) {
+                return `命中报错正则「${rule.raw}」`;
             }
+        } else if (rule.literal && text.includes(rule.literal)) {
+            return `命中报错词「${rule.literal}」`;
         }
     }
-
     return null;
 }
 
@@ -696,29 +776,38 @@ function verifyLastAssistantReply() {
     const ctx = getSTContext();
     const chat = ctx?.chat;
     if (!Array.isArray(chat) || chat.length === 0) {
-        return { ok: false, reason: '当前聊天记录为空' };
+        return { ok: true, reason: '' };
     }
     const last = chat[chat.length - 1];
     if (!last) {
-        return { ok: false, reason: '未检测到最新消息' };
-    }
-    if (last.is_user) {
-        return { ok: false, reason: 'AI 未返回回复（可能是接口报错或超时）' };
-    }
-    if (last.is_system) {
-        return { ok: false, reason: '最新消息为系统提示/报错，已自动暂停' };
-    }
-    if (last.extra?.error || last.extra?.api_error) {
-        return { ok: false, reason: '检测到接口错误标记，已自动暂停' };
-    }
-    const text = typeof last.mes === 'string' ? last.mes.trim() : '';
-    if (!text) {
-        return { ok: false, reason: 'AI 返回了空内容' };
+        return { ok: true, reason: '' };
     }
 
-    const errorHit = detectErrorInReplyText(text);
-    if (errorHit) {
-        return { ok: false, reason: errorHit };
+    if (state.settings.checkEmptyReply) {
+        if (last.is_user) {
+            return { ok: false, reason: 'AI 未返回回复（接口可能超时或断开）' };
+        }
+        const text = typeof last.mes === 'string' ? last.mes.trim() : '';
+        if (!text) {
+            return { ok: false, reason: 'AI 返回了空内容' };
+        }
+    }
+
+    if (state.settings.checkSystemErrorFlag) {
+        if (last.is_system) {
+            return { ok: false, reason: '最新消息为系统错误消息 (is_system)' };
+        }
+        if (last.extra?.error || last.extra?.api_error) {
+            return { ok: false, reason: '检测到接口错误标记 (extra.error)' };
+        }
+    }
+
+    const text = typeof last.mes === 'string' ? last.mes.trim() : '';
+    if (text) {
+        const errorHit = detectErrorInReplyText(text);
+        if (errorHit) {
+            return { ok: false, reason: errorHit };
+        }
     }
 
     return { ok: true, reason: '' };
@@ -809,6 +898,7 @@ function bindSillyTavernEvents() {
         await loadQueueForCurrentChat();
         state.status = state.queue.length > 0 && wasActive ? 'paused' : 'idle';
         state.pauseReason = state.status === 'paused' ? '已切换对话，队列自动暂停' : '';
+        state.pausedByError = false;
         releaseWakeLock();
         renderUI();
     });
@@ -828,7 +918,7 @@ function bindSillyTavernEvents() {
 }
 
 // ---------------------------------------------------------------------------
-// Queue Manipulation Actions
+// Queue & Preset Manipulation Actions
 // ---------------------------------------------------------------------------
 
 async function addQueueItems(texts) {
@@ -897,9 +987,58 @@ async function clearQueue() {
     showToast('队列已清空');
 }
 
+function addPreset(label, text) {
+    const cleanText = (text || '').trim();
+    if (!cleanText) return false;
+    const cleanLabel = (label || '').trim();
+    state.presets.push({
+        id: genId(),
+        label: cleanLabel,
+        text: cleanText,
+        createdAt: Date.now(),
+    });
+    savePresets();
+    renderUI();
+    return true;
+}
+
+function movePreset(index, delta) {
+    const target = index + delta;
+    if (target < 0 || target >= state.presets.length) return;
+    const [item] = state.presets.splice(index, 1);
+    state.presets.splice(target, 0, item);
+    savePresets();
+    renderUI();
+}
+
+function deletePreset(index) {
+    if (index < 0 || index >= state.presets.length) return;
+    state.presets.splice(index, 1);
+    savePresets();
+    renderUI();
+}
+
+async function enqueuePreset(preset) {
+    if (!preset?.text) return;
+    await addQueueItems([preset.text]);
+    const name = summarizeLabel(preset.label, preset.text, 14);
+    showToast(`已将「${name}」加入队列（共 ${state.queue.length} 条）`);
+}
+
 // ---------------------------------------------------------------------------
 // UI Construction & Rendering
 // ---------------------------------------------------------------------------
+
+function switchTab(tabName) {
+    state.activeTab = tabName;
+    for (const [key, btn] of Object.entries(ui.tabBtns)) {
+        btn?.classList.toggle('is-active', key === tabName);
+    }
+    for (const [key, pane] of Object.entries(ui.tabPanes)) {
+        pane?.classList.toggle('is-active', key === tabName);
+    }
+    renderUI();
+}
 
 function openPanel() {
     if (!ui.overlay) return;
@@ -912,6 +1051,7 @@ function closePanel() {
     if (!ui.overlay) return;
     state.panelOpen = false;
     state.editingId = null;
+    state.editingPresetId = null;
     ui.overlay.classList.remove('ttaq-open');
 }
 
@@ -934,7 +1074,7 @@ function buildPanelDOM() {
 
             <div class="ttaq-controls">
                 <button type="button" class="ttaq-btn ttaq-btn-primary" id="ttaq_toggle_run_btn">▶ 开始队列</button>
-                <button type="button" class="ttaq-btn" id="ttaq_send_now_btn" title="立即发送队首消息">⏭ 立即发下一条</button>
+                <button type="button" class="ttaq-btn" id="ttaq_send_now_btn" title="立即发送队首消息">⏭ 立即发</button>
                 <button type="button" class="ttaq-btn ttaq-btn-danger" id="ttaq_clear_btn">🗑 清空</button>
                 <label class="ttaq-inline-delay" title="AI 回复完成后等待多少秒发送下一条">
                     <span>间隔</span>
@@ -943,35 +1083,80 @@ function buildPanelDOM() {
                 </label>
             </div>
 
+            <div class="ttaq-tabs" role="tablist">
+                <button type="button" class="ttaq-tab-btn is-active" data-tab="queue" id="ttaq_tab_btn_queue">📋 队列 (0)</button>
+                <button type="button" class="ttaq-tab-btn" data-tab="presets" id="ttaq_tab_btn_presets">⭐ 常用消息 (0)</button>
+                <button type="button" class="ttaq-tab-btn" data-tab="settings" id="ttaq_tab_btn_settings">⚙ 设置 & 报错</button>
+            </div>
+
             <div class="ttaq-body">
-                <div class="ttaq-composer">
-                    <textarea
-                        class="ttaq-textarea"
-                        id="ttaq_composer_input"
-                        placeholder="输入提前准备好的消息…&#10;提示：每写一行按回车，点「按换行批量添加」即可每行拆成一条！"
-                    ></textarea>
-                    <div class="ttaq-composer-actions">
-                        <div class="ttaq-composer-btns">
-                            <button type="button" class="ttaq-btn ttaq-btn-accent ttaq-btn-sm" id="ttaq_add_btn">+ 整段加入(1条)</button>
-                            <button type="button" class="ttaq-btn ttaq-btn-sm" id="ttaq_batch_add_btn">📑 按换行批量添加</button>
+                <!-- TAB 1: QUEUE -->
+                <div class="ttaq-tab-pane is-active" id="ttaq_pane_queue">
+                    <div class="ttaq-section ttaq-quick-bar" id="ttaq_quick_wrap">
+                        <div class="ttaq-quick-header">
+                            <span>⭐ 常用消息（点击直接加入队列）</span>
+                            <button type="button" class="ttaq-link-btn" id="ttaq_goto_presets_btn">管理常用 →</button>
                         </div>
-                        <span class="ttaq-hint">按会话独立保存</span>
+                        <div class="ttaq-chip-list" id="ttaq_quick_chips"></div>
+                    </div>
+
+                    <div class="ttaq-section ttaq-composer">
+                        <textarea
+                            class="ttaq-textarea"
+                            id="ttaq_composer_input"
+                            placeholder="输入提前准备好的消息…&#10;提示：每写一行按回车，点「按换行批量添加」即可每行拆成一条！"
+                        ></textarea>
+                        <div class="ttaq-composer-actions">
+                            <div class="ttaq-composer-btns">
+                                <button type="button" class="ttaq-btn ttaq-btn-accent ttaq-btn-sm" id="ttaq_add_btn">+ 整段加入</button>
+                                <button type="button" class="ttaq-btn ttaq-btn-sm" id="ttaq_batch_add_btn">📑 按换行批量添加</button>
+                                <button type="button" class="ttaq-btn ttaq-btn-sm" id="ttaq_save_as_preset_btn" title="把输入框里的内容保存为常用消息">⭐ 存为常用</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="ttaq-section">
+                        <div class="ttaq-list-header">
+                            <span id="ttaq_list_count">待发送消息 (0)</span>
+                            <span class="ttaq-hint">按会话保存 · 第 1 条最先发送</span>
+                        </div>
+                        <div class="ttaq-list" id="ttaq_list"></div>
                     </div>
                 </div>
 
-                <div class="ttaq-list-header">
-                    <span id="ttaq_list_count">待发送消息 (0)</span>
-                    <span class="ttaq-hint">第 1 条将最先发送</span>
-                </div>
-                <div class="ttaq-list" id="ttaq_list"></div>
+                <!-- TAB 2: SAVED PRESETS -->
+                <div class="ttaq-tab-pane" id="ttaq_pane_presets">
+                    <div class="ttaq-section ttaq-composer">
+                        <input
+                            type="text"
+                            class="ttaq-input"
+                            id="ttaq_preset_label_input"
+                            placeholder="按钮简称（可选，如：继续推进 / 心理描写）"
+                        />
+                        <textarea
+                            class="ttaq-textarea"
+                            id="ttaq_preset_text_input"
+                            placeholder="输入要保存的常用消息完整内容…"
+                        ></textarea>
+                        <div class="ttaq-composer-actions">
+                            <button type="button" class="ttaq-btn ttaq-btn-accent ttaq-btn-sm" id="ttaq_preset_add_btn">⭐ 保存到常用消息</button>
+                            <span class="ttaq-hint">所有角色对话通用</span>
+                        </div>
+                    </div>
 
-                <details class="ttaq-settings" open>
-                    <summary>⚙ 更多设置</summary>
-                    <div class="ttaq-settings-body">
-                        <label class="ttaq-setting-row">
-                            <span>AI 报错或空回复时自动暂停</span>
-                            <input type="checkbox" id="ttaq_pause_err_input" />
-                        </label>
+                    <div class="ttaq-section">
+                        <div class="ttaq-list-header">
+                            <span id="ttaq_preset_list_count">已保存常用消息 (0)</span>
+                            <span class="ttaq-hint">点击「+ 加入队列」即可排入发送</span>
+                        </div>
+                        <div class="ttaq-list" id="ttaq_preset_list"></div>
+                    </div>
+                </div>
+
+                <!-- TAB 3: SETTINGS & ERROR RULES -->
+                <div class="ttaq-tab-pane" id="ttaq_pane_settings">
+                    <div class="ttaq-section ttaq-card">
+                        <div class="ttaq-card-title">基础与提醒设置</div>
                         <label class="ttaq-setting-row">
                             <span>全部发完 / 报错暂停时震动与提示音</span>
                             <input type="checkbox" id="ttaq_notify_input" />
@@ -980,25 +1165,47 @@ function buildPanelDOM() {
                             <span>运行中尝试保持屏幕常亮 (WakeLock)</span>
                             <input type="checkbox" id="ttaq_wakelock_input" />
                         </label>
-                        <label class="ttaq-setting-col">
-                            <span>自定义报错暂停词（逗号分隔，内置已含 [API 错误] 等）</span>
-                            <input type="text" id="ttaq_custom_keywords_input" placeholder="例如：余额不足, 请求过多, overloaded" />
-                        </label>
                     </div>
-                </details>
+
+                    <div class="ttaq-section ttaq-card">
+                        <div class="ttaq-card-title">
+                            <span>报错自动暂停与规则自定义</span>
+                            <button type="button" class="ttaq-btn ttaq-btn-sm" id="ttaq_reset_rules_btn">恢复默认规则</button>
+                        </div>
+                        <label class="ttaq-setting-row">
+                            <span>启用异常 / 报错自动暂停（总开关）</span>
+                            <input type="checkbox" id="ttaq_pause_err_input" />
+                        </label>
+                        <label class="ttaq-setting-row">
+                            <span>检测空回复 / 未收到 AI 回复</span>
+                            <input type="checkbox" id="ttaq_check_empty_input" />
+                        </label>
+                        <label class="ttaq-setting-row">
+                            <span>检测系统错误标记 (is_system / extra.error)</span>
+                            <input type="checkbox" id="ttaq_check_sys_input" />
+                        </label>
+                        <div class="ttaq-setting-col">
+                            <span>正文报错匹配规则（<strong>每行一条</strong>，可自由增删修改；误判的词直接删掉即可）：</span>
+                            <textarea
+                                class="ttaq-textarea ttaq-textarea-tall"
+                                id="ttaq_error_rules_input"
+                                placeholder="每行一条报错关键词；也支持 /正则/i 写法。留空则不匹配正文关键词。"
+                            ></textarea>
+                            <span class="ttaq-hint">提示：普通文本按包含匹配；如需正则请用 <code>/表达式/i</code> 包裹；以 <code>#</code> 开头的行会被忽略。</span>
+                        </div>
+                    </div>
+                </div>
             </div>
         </div>
     `;
 
     document.body.appendChild(overlay);
 
-    // Toast
     const toast = document.createElement('div');
     toast.className = 'ttaq-toast';
     toast.id = 'ttaq_toast';
     document.body.appendChild(toast);
 
-    // Floating fallback button
     const fab = document.createElement('button');
     fab.type = 'button';
     fab.className = 'ttaq-fab';
@@ -1016,23 +1223,55 @@ function buildPanelDOM() {
     ui.toggleRunBtn = overlay.querySelector('#ttaq_toggle_run_btn');
     ui.sendNowBtn = overlay.querySelector('#ttaq_send_now_btn');
     ui.clearBtn = overlay.querySelector('#ttaq_clear_btn');
+    ui.delayInput = overlay.querySelector('#ttaq_delay_input');
+
+    ui.tabBtns = {
+        queue: overlay.querySelector('#ttaq_tab_btn_queue'),
+        presets: overlay.querySelector('#ttaq_tab_btn_presets'),
+        settings: overlay.querySelector('#ttaq_tab_btn_settings'),
+    };
+    ui.tabPanes = {
+        queue: overlay.querySelector('#ttaq_pane_queue'),
+        presets: overlay.querySelector('#ttaq_pane_presets'),
+        settings: overlay.querySelector('#ttaq_pane_settings'),
+    };
+
+    ui.quickChipsWrap = overlay.querySelector('#ttaq_quick_wrap');
+    ui.quickChipsEl = overlay.querySelector('#ttaq_quick_chips');
     ui.composerInput = overlay.querySelector('#ttaq_composer_input');
     ui.addBtn = overlay.querySelector('#ttaq_add_btn');
     ui.batchAddBtn = overlay.querySelector('#ttaq_batch_add_btn');
+    ui.saveAsPresetBtn = overlay.querySelector('#ttaq_save_as_preset_btn');
     ui.listCount = overlay.querySelector('#ttaq_list_count');
     ui.listEl = overlay.querySelector('#ttaq_list');
-    ui.delayInput = overlay.querySelector('#ttaq_delay_input');
+
+    ui.presetLabelInput = overlay.querySelector('#ttaq_preset_label_input');
+    ui.presetTextInput = overlay.querySelector('#ttaq_preset_text_input');
+    ui.presetAddBtn = overlay.querySelector('#ttaq_preset_add_btn');
+    ui.presetListCount = overlay.querySelector('#ttaq_preset_list_count');
+    ui.presetListEl = overlay.querySelector('#ttaq_preset_list');
+
     ui.pauseOnErrorInput = overlay.querySelector('#ttaq_pause_err_input');
+    ui.checkEmptyInput = overlay.querySelector('#ttaq_check_empty_input');
+    ui.checkSysFlagInput = overlay.querySelector('#ttaq_check_sys_input');
+    ui.errorRulesInput = overlay.querySelector('#ttaq_error_rules_input');
+    ui.resetRulesBtn = overlay.querySelector('#ttaq_reset_rules_btn');
     ui.notifyInput = overlay.querySelector('#ttaq_notify_input');
     ui.keepAwakeInput = overlay.querySelector('#ttaq_wakelock_input');
-    ui.customKeywordsInput = overlay.querySelector('#ttaq_custom_keywords_input');
 
-    // Panel events
+    // Close & backdrop events
     overlay.addEventListener('click', (e) => {
         if (e.target === overlay) closePanel();
     });
     overlay.querySelector('#ttaq_close_btn').addEventListener('click', closePanel);
 
+    // Tab switching
+    for (const [tabKey, btn] of Object.entries(ui.tabBtns)) {
+        btn.addEventListener('click', () => switchTab(tabKey));
+    }
+    overlay.querySelector('#ttaq_goto_presets_btn').addEventListener('click', () => switchTab('presets'));
+
+    // Top controls
     ui.toggleRunBtn.addEventListener('click', () => {
         if (state.status === 'running' || state.status === 'cooldown') {
             setPaused('已手动暂停');
@@ -1061,6 +1300,7 @@ function buildPanelDOM() {
         }
     });
 
+    // Queue composer actions
     ui.addBtn.addEventListener('click', async () => {
         const val = ui.composerInput.value.trim();
         if (!val) return;
@@ -1078,12 +1318,32 @@ function buildPanelDOM() {
         showToast(`已按换行拆分为 ${count} 条消息加入队列`);
     });
 
+    ui.saveAsPresetBtn.addEventListener('click', () => {
+        const val = ui.composerInput.value.trim();
+        if (!val) {
+            showToast('请先在输入框输入要保存为常用消息的内容');
+            return;
+        }
+        addPreset('', val);
+        showToast('⭐ 已保存到常用消息，点击上方标签即可直接入队');
+    });
+
+    // Presets tab actions
+    ui.presetAddBtn.addEventListener('click', () => {
+        const label = ui.presetLabelInput.value.trim();
+        const text = ui.presetTextInput.value.trim();
+        if (!text) {
+            showToast('请输入常用消息内容');
+            return;
+        }
+        addPreset(label, text);
+        ui.presetLabelInput.value = '';
+        ui.presetTextInput.value = '';
+        showToast('⭐ 已保存常用消息');
+    });
+
     // Settings bindings
-    ui.delayInput.value = String(state.settings.delaySeconds);
-    ui.pauseOnErrorInput.checked = state.settings.pauseOnError;
-    ui.notifyInput.checked = state.settings.notifyOnComplete;
-    ui.keepAwakeInput.checked = state.settings.keepAwake;
-    ui.customKeywordsInput.value = state.settings.customErrorKeywords || '';
+    syncSettingsInputsFromState();
 
     ui.delayInput.addEventListener('change', () => {
         state.settings.delaySeconds = clampDelay(ui.delayInput.value);
@@ -1093,6 +1353,25 @@ function buildPanelDOM() {
     ui.pauseOnErrorInput.addEventListener('change', () => {
         state.settings.pauseOnError = ui.pauseOnErrorInput.checked;
         saveSettings();
+    });
+    ui.checkEmptyInput.addEventListener('change', () => {
+        state.settings.checkEmptyReply = ui.checkEmptyInput.checked;
+        saveSettings();
+    });
+    ui.checkSysFlagInput.addEventListener('change', () => {
+        state.settings.checkSystemErrorFlag = ui.checkSysFlagInput.checked;
+        saveSettings();
+    });
+    ui.errorRulesInput.addEventListener('input', () => {
+        state.settings.errorRulesText = ui.errorRulesInput.value;
+        saveSettings();
+    });
+    ui.resetRulesBtn.addEventListener('click', () => {
+        if (!window.confirm('确定将正文报错匹配规则恢复为默认列表吗？')) return;
+        state.settings.errorRulesText = DEFAULT_ERROR_RULES;
+        ui.errorRulesInput.value = DEFAULT_ERROR_RULES;
+        saveSettings();
+        showToast('已恢复默认报错规则');
     });
     ui.notifyInput.addEventListener('change', () => {
         state.settings.notifyOnComplete = ui.notifyInput.checked;
@@ -1107,10 +1386,17 @@ function buildPanelDOM() {
             requestWakeLock();
         }
     });
-    ui.customKeywordsInput.addEventListener('change', () => {
-        state.settings.customErrorKeywords = ui.customKeywordsInput.value.trim();
-        saveSettings();
-    });
+}
+
+function syncSettingsInputsFromState() {
+    if (!ui.delayInput) return;
+    ui.delayInput.value = String(state.settings.delaySeconds);
+    ui.pauseOnErrorInput.checked = Boolean(state.settings.pauseOnError);
+    ui.checkEmptyInput.checked = Boolean(state.settings.checkEmptyReply);
+    ui.checkSysFlagInput.checked = Boolean(state.settings.checkSystemErrorFlag);
+    ui.errorRulesInput.value = state.settings.errorRulesText ?? '';
+    ui.notifyInput.checked = Boolean(state.settings.notifyOnComplete);
+    ui.keepAwakeInput.checked = Boolean(state.settings.keepAwake);
 }
 
 function mountInputBarButtons() {
@@ -1170,12 +1456,19 @@ function mountInputBarButtons() {
 
 function renderStatusOnly() {
     const count = state.queue.length;
+    const presetCount = state.presets.length;
 
-    // Update badges
     for (const b of [ui.badge, ui.fabBadge]) {
         if (!b) continue;
         b.textContent = String(count);
         b.classList.toggle('ttaq-hidden', count === 0);
+    }
+
+    if (ui.tabBtns.queue) {
+        ui.tabBtns.queue.textContent = `📋 队列 (${count})`;
+    }
+    if (ui.tabBtns.presets) {
+        ui.tabBtns.presets.textContent = `⭐ 常用 (${presetCount})`;
     }
 
     if (ui.openBtn) {
@@ -1212,7 +1505,7 @@ function renderStatusOnly() {
 
     if (ui.toggleRunBtn) {
         const active = state.status === 'running' || state.status === 'cooldown';
-        ui.toggleRunBtn.textContent = active ? '⏸ 暂停队列' : '▶ 开始队列';
+        ui.toggleRunBtn.textContent = active ? '⏸ 暂停' : '▶ 开始队列';
         ui.toggleRunBtn.classList.toggle('ttaq-btn-primary', !active);
         ui.toggleRunBtn.classList.toggle('ttaq-btn-warn', active);
         ui.toggleRunBtn.disabled = !active && count === 0;
@@ -1227,7 +1520,40 @@ function renderStatusOnly() {
     }
 }
 
-function renderList() {
+function renderQuickChips() {
+    if (!ui.quickChipsEl) return;
+    ui.quickChipsEl.innerHTML = '';
+
+    if (state.presets.length === 0) {
+        const hint = document.createElement('span');
+        hint.className = 'ttaq-hint';
+        hint.textContent = '暂无常用消息。可在下方输入后点「⭐ 存为常用」，或点右上角「管理常用 →」添加。';
+        ui.quickChipsEl.appendChild(hint);
+        return;
+    }
+
+    state.presets.forEach((preset) => {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'ttaq-chip';
+        chip.title = `点击直接加入队列：\n${preset.text}`;
+
+        const plus = document.createElement('span');
+        plus.textContent = '+';
+        plus.style.fontWeight = '700';
+
+        const label = document.createElement('span');
+        label.className = 'ttaq-chip-label';
+        label.textContent = summarizeLabel(preset.label, preset.text, 20);
+
+        chip.appendChild(plus);
+        chip.appendChild(label);
+        chip.addEventListener('click', () => enqueuePreset(preset));
+        ui.quickChipsEl.appendChild(chip);
+    });
+}
+
+function renderQueueList() {
     if (!ui.listEl || !ui.listCount) return;
     ui.listCount.textContent = `待发送消息 (${state.queue.length})`;
     ui.listEl.innerHTML = '';
@@ -1235,14 +1561,14 @@ function renderList() {
     if (state.queue.length === 0) {
         const empty = document.createElement('div');
         empty.className = 'ttaq-empty';
-        empty.textContent = '当前没有排队消息。\n你可以在上方输入多条内容，或直接点聊天输入框旁的入队按钮。';
+        empty.textContent = '当前没有排队消息。\n可点击上方常用消息一键入队，或在输入框编写多条内容。';
         ui.listEl.appendChild(empty);
         return;
     }
 
     state.queue.forEach((item, idx) => {
         const card = document.createElement('div');
-        card.className = 'ttaq-item';
+        card.className = `ttaq-item${idx === 0 ? ' is-first-queue' : ''}`;
 
         if (state.editingId === item.id) {
             const ta = document.createElement('textarea');
@@ -1289,12 +1615,16 @@ function renderList() {
             indexBadge.className = 'ttaq-item-index';
             indexBadge.textContent = String(idx + 1);
 
+            const contentWrap = document.createElement('div');
+            contentWrap.className = 'ttaq-item-content';
+
             const textEl = document.createElement('div');
             textEl.className = 'ttaq-item-text';
             textEl.textContent = item.text;
 
+            contentWrap.appendChild(textEl);
             top.appendChild(indexBadge);
-            top.appendChild(textEl);
+            top.appendChild(contentWrap);
 
             const actions = document.createElement('div');
             actions.className = 'ttaq-item-actions';
@@ -1310,15 +1640,23 @@ function renderList() {
                 return btn;
             };
 
+            actions.appendChild(
+                makeBtn('⭐', '保存为常用消息', () => {
+                    addPreset('', item.text);
+                    showToast('⭐ 已保存到常用消息');
+                }),
+            );
             if (idx > 0) {
                 actions.appendChild(makeBtn('置顶', '移到最前', () => moveItemToTop(idx)));
             }
             actions.appendChild(makeBtn('↑', '上移', () => moveItem(idx, -1), '', idx === 0));
             actions.appendChild(makeBtn('↓', '下移', () => moveItem(idx, 1), '', idx === state.queue.length - 1));
-            actions.appendChild(makeBtn('编辑', '编辑消息', () => {
-                state.editingId = item.id;
-                renderUI();
-            }));
+            actions.appendChild(
+                makeBtn('编辑', '编辑消息', () => {
+                    state.editingId = item.id;
+                    renderUI();
+                }),
+            );
             actions.appendChild(makeBtn('删除', '删除消息', () => deleteItem(idx), 'ttaq-btn-danger'));
 
             card.appendChild(top);
@@ -1329,10 +1667,149 @@ function renderList() {
     });
 }
 
+function renderPresetsList() {
+    if (!ui.presetListEl || !ui.presetListCount) return;
+    ui.presetListCount.textContent = `已保存常用消息 (${state.presets.length})`;
+    ui.presetListEl.innerHTML = '';
+
+    if (state.presets.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'ttaq-empty';
+        empty.textContent = '还没有保存常用消息。\n在上方输入常用的推进指令或对话，保存后即可随时一键填入发送队列！';
+        ui.presetListEl.appendChild(empty);
+        return;
+    }
+
+    state.presets.forEach((preset, idx) => {
+        const card = document.createElement('div');
+        card.className = 'ttaq-item';
+
+        if (state.editingPresetId === preset.id) {
+            const labelIn = document.createElement('input');
+            labelIn.type = 'text';
+            labelIn.className = 'ttaq-input';
+            labelIn.placeholder = '按钮简称（可选）';
+            labelIn.value = preset.label || '';
+
+            const textIn = document.createElement('textarea');
+            textIn.className = 'ttaq-textarea';
+            textIn.value = preset.text;
+
+            const actions = document.createElement('div');
+            actions.className = 'ttaq-item-actions';
+
+            const cancelBtn = document.createElement('button');
+            cancelBtn.type = 'button';
+            cancelBtn.className = 'ttaq-btn ttaq-btn-sm';
+            cancelBtn.textContent = '取消';
+            cancelBtn.addEventListener('click', () => {
+                state.editingPresetId = null;
+                renderUI();
+            });
+
+            const saveBtn = document.createElement('button');
+            saveBtn.type = 'button';
+            saveBtn.className = 'ttaq-btn ttaq-btn-accent ttaq-btn-sm';
+            saveBtn.textContent = '保存';
+            saveBtn.addEventListener('click', () => {
+                const newText = textIn.value.trim();
+                if (!newText) {
+                    showToast('常用消息内容不能为空');
+                    return;
+                }
+                preset.label = labelIn.value.trim();
+                preset.text = newText;
+                state.editingPresetId = null;
+                savePresets();
+                renderUI();
+            });
+
+            actions.appendChild(cancelBtn);
+            actions.appendChild(saveBtn);
+            card.appendChild(labelIn);
+            card.appendChild(textIn);
+            card.appendChild(actions);
+        } else {
+            const top = document.createElement('div');
+            top.className = 'ttaq-item-top';
+
+            const indexBadge = document.createElement('span');
+            indexBadge.className = 'ttaq-item-index';
+            indexBadge.textContent = '⭐';
+
+            const contentWrap = document.createElement('div');
+            contentWrap.className = 'ttaq-item-content';
+
+            if (preset.label) {
+                const titleEl = document.createElement('div');
+                titleEl.className = 'ttaq-item-title';
+                titleEl.textContent = preset.label;
+                contentWrap.appendChild(titleEl);
+            }
+
+            const textEl = document.createElement('div');
+            textEl.className = 'ttaq-item-text';
+            textEl.textContent = preset.text;
+            contentWrap.appendChild(textEl);
+
+            top.appendChild(indexBadge);
+            top.appendChild(contentWrap);
+
+            const actions = document.createElement('div');
+            actions.className = 'ttaq-item-actions';
+
+            const makeBtn = (label, title, onClick, extraClass = '', disabled = false) => {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = `ttaq-btn ttaq-btn-sm ${extraClass}`.trim();
+                btn.textContent = label;
+                btn.title = title;
+                btn.disabled = disabled;
+                btn.addEventListener('click', onClick);
+                return btn;
+            };
+
+            actions.appendChild(
+                makeBtn('+ 加入队列', '直接加入当前会话的发送队列', () => enqueuePreset(preset), 'ttaq-btn-accent'),
+            );
+            actions.appendChild(
+                makeBtn('填入编辑框', '复制到队列输入框以便微调后入队', () => {
+                    if (ui.composerInput) {
+                        ui.composerInput.value = preset.text;
+                        switchTab('queue');
+                        ui.composerInput.focus();
+                    }
+                }),
+            );
+            actions.appendChild(makeBtn('↑', '上移', () => movePreset(idx, -1), '', idx === 0));
+            actions.appendChild(
+                makeBtn('↓', '下移', () => movePreset(idx, 1), '', idx === state.presets.length - 1),
+            );
+            actions.appendChild(
+                makeBtn('编辑', '编辑该常用消息', () => {
+                    state.editingPresetId = preset.id;
+                    renderUI();
+                }),
+            );
+            actions.appendChild(makeBtn('删除', '删除该常用消息', () => deletePreset(idx), 'ttaq-btn-danger'));
+
+            card.appendChild(top);
+            card.appendChild(actions);
+        }
+
+        ui.presetListEl.appendChild(card);
+    });
+}
+
 function renderUI() {
     renderStatusOnly();
-    if (state.panelOpen) {
-        renderList();
+    if (!state.panelOpen) return;
+
+    if (state.activeTab === 'queue') {
+        renderQuickChips();
+        renderQueueList();
+    } else if (state.activeTab === 'presets') {
+        renderPresetsList();
     }
 }
 
@@ -1344,7 +1821,6 @@ async function init() {
     if (window.__TT_AUTO_QUEUE_INITIALIZED__) return;
     window.__TT_AUTO_QUEUE_INITIALIZED__ = true;
 
-    // Wait for TauriTavern host if present
     try {
         await (window.__TAURITAVERN__?.ready ?? window.__TAURITAVERN_MAIN_READY__);
     } catch {
@@ -1352,9 +1828,9 @@ async function init() {
     }
 
     loadSettings();
+    loadPresets();
     buildPanelDOM();
 
-    // Retry mounting input bar buttons in case send form renders slightly later
     let attempts = 0;
     const tryMount = () => {
         if (mountInputBarButtons() || attempts >= 15) {
@@ -1368,7 +1844,6 @@ async function init() {
 
     await loadQueueForCurrentChat();
 
-    // Retry binding SillyTavern events in case getContext() initializes slightly later
     let bindAttempts = 0;
     const tryBindEvents = () => {
         if (bindSillyTavernEvents() || bindAttempts >= 20) return;
