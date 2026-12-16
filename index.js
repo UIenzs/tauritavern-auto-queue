@@ -11,7 +11,7 @@
  */
 
 const EXT_NAMESPACE = 'tt-auto-send-queue';
-const EXT_VERSION = '1.1.0';
+const EXT_VERSION = '1.1.1';
 const SETTINGS_STORAGE_KEY = `${EXT_NAMESPACE}:settings:v1`;
 const PRESETS_STORAGE_KEY = `${EXT_NAMESPACE}:presets:v1`;
 const FALLBACK_QUEUE_PREFIX = `${EXT_NAMESPACE}:queue:`;
@@ -47,6 +47,7 @@ const state = {
     presets: [],
     editingId: null,
     editingPresetId: null,
+    composerCaret: null,
     isGenerating: false,
     stoppedByUser: false,
     dispatchSawActivity: false,
@@ -1018,11 +1019,44 @@ function deletePreset(index) {
     renderUI();
 }
 
-async function enqueuePreset(preset) {
-    if (!preset?.text) return;
-    await addQueueItems([preset.text]);
+function insertPresetIntoComposer(preset) {
+    if (!preset?.text || !ui.composerInput) return;
+
+    if (state.activeTab !== 'queue') {
+        switchTab('queue');
+    }
+
+    const ta = ui.composerInput;
+    const isFocused = document.activeElement === ta;
+    let start = ta.value.length;
+    let end = ta.value.length;
+
+    if (isFocused && typeof ta.selectionStart === 'number' && typeof ta.selectionEnd === 'number') {
+        start = ta.selectionStart;
+        end = ta.selectionEnd;
+    } else if (typeof state.composerCaret === 'number') {
+        const clamped = Math.max(0, Math.min(ta.value.length, state.composerCaret));
+        start = clamped;
+        end = clamped;
+    }
+
+    const before = ta.value.slice(0, start);
+    const after = ta.value.slice(end);
+    ta.value = `${before}${preset.text}${after}`;
+
+    const nextCaret = before.length + preset.text.length;
+    state.composerCaret = nextCaret;
+    if (isFocused) {
+        try {
+            ta.setSelectionRange(nextCaret, nextCaret);
+        } catch {
+            // Ignore
+        }
+    }
+
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
     const name = summarizeLabel(preset.label, preset.text, 14);
-    showToast(`已将「${name}」加入队列（共 ${state.queue.length} 条）`);
+    showToast(`已填入「${name}」，可继续拼接或选择整段/分条入队`, 1800);
 }
 
 // ---------------------------------------------------------------------------
@@ -1094,7 +1128,7 @@ function buildPanelDOM() {
                 <div class="ttaq-tab-pane is-active" id="ttaq_pane_queue">
                     <div class="ttaq-section ttaq-quick-bar" id="ttaq_quick_wrap">
                         <div class="ttaq-quick-header">
-                            <span>⭐ 常用消息（点击直接加入队列）</span>
+                            <span>⭐ 常用消息（点击追加到输入框，不换行）</span>
                             <button type="button" class="ttaq-link-btn" id="ttaq_goto_presets_btn">管理常用 →</button>
                         </div>
                         <div class="ttaq-chip-list" id="ttaq_quick_chips"></div>
@@ -1104,13 +1138,14 @@ function buildPanelDOM() {
                         <textarea
                             class="ttaq-textarea"
                             id="ttaq_composer_input"
-                            placeholder="输入提前准备好的消息…&#10;提示：每写一行按回车，点「按换行批量添加」即可每行拆成一条！"
+                            placeholder="输入或点击上方常用消息拼接内容…&#10;提示：自行按回车换行后，可点「按换行批量添加」分条入队，或点「整段加入」作为单条入队！"
                         ></textarea>
                         <div class="ttaq-composer-actions">
                             <div class="ttaq-composer-btns">
-                                <button type="button" class="ttaq-btn ttaq-btn-accent ttaq-btn-sm" id="ttaq_add_btn">+ 整段加入</button>
-                                <button type="button" class="ttaq-btn ttaq-btn-sm" id="ttaq_batch_add_btn">📑 按换行批量添加</button>
+                                <button type="button" class="ttaq-btn ttaq-btn-accent ttaq-btn-sm" id="ttaq_add_btn">+ 整段加入(1条)</button>
+                                <button type="button" class="ttaq-btn ttaq-btn-sm" id="ttaq_batch_add_btn">📑 按换行分条加入</button>
                                 <button type="button" class="ttaq-btn ttaq-btn-sm" id="ttaq_save_as_preset_btn" title="把输入框里的内容保存为常用消息">⭐ 存为常用</button>
+                                <button type="button" class="ttaq-btn ttaq-btn-sm" id="ttaq_clear_input_btn" title="清空当前输入框">清空输入</button>
                             </div>
                         </div>
                     </div>
@@ -1147,7 +1182,7 @@ function buildPanelDOM() {
                     <div class="ttaq-section">
                         <div class="ttaq-list-header">
                             <span id="ttaq_preset_list_count">已保存常用消息 (0)</span>
-                            <span class="ttaq-hint">点击「+ 加入队列」即可排入发送</span>
+                            <span class="ttaq-hint">点击「填入输入框」追加到编辑框（不换行）</span>
                         </div>
                         <div class="ttaq-list" id="ttaq_preset_list"></div>
                     </div>
@@ -1300,13 +1335,24 @@ function buildPanelDOM() {
         }
     });
 
+    // Track caret position in composer so tapping quick chips inserts seamlessly without forcing newline
+    const syncComposerCaret = () => {
+        if (typeof ui.composerInput?.selectionStart === 'number') {
+            state.composerCaret = ui.composerInput.selectionStart;
+        }
+    };
+    ['click', 'keyup', 'select', 'input', 'blur'].forEach((evt) => {
+        ui.composerInput.addEventListener(evt, syncComposerCaret);
+    });
+
     // Queue composer actions
     ui.addBtn.addEventListener('click', async () => {
         const val = ui.composerInput.value.trim();
         if (!val) return;
         await addQueueItems([val]);
         ui.composerInput.value = '';
-        showToast(`已加入队列（共 ${state.queue.length} 条）`);
+        state.composerCaret = null;
+        showToast(`已整段加入队列（共 ${state.queue.length} 条）`);
     });
 
     ui.batchAddBtn.addEventListener('click', async () => {
@@ -1315,7 +1361,14 @@ function buildPanelDOM() {
         if (parts.length === 0) return;
         const count = await addQueueItems(parts);
         ui.composerInput.value = '';
+        state.composerCaret = null;
         showToast(`已按换行拆分为 ${count} 条消息加入队列`);
+    });
+
+    overlay.querySelector('#ttaq_clear_input_btn').addEventListener('click', () => {
+        if (!ui.composerInput.value) return;
+        ui.composerInput.value = '';
+        state.composerCaret = null;
     });
 
     ui.saveAsPresetBtn.addEventListener('click', () => {
@@ -1536,7 +1589,10 @@ function renderQuickChips() {
         const chip = document.createElement('button');
         chip.type = 'button';
         chip.className = 'ttaq-chip';
-        chip.title = `点击直接加入队列：\n${preset.text}`;
+        chip.title = `点击追加到输入框（不换行）：\n${preset.text}`;
+
+        // Prevent desktop mousedown from blurring textarea when user is actively typing
+        chip.addEventListener('mousedown', (e) => e.preventDefault());
 
         const plus = document.createElement('span');
         plus.textContent = '+';
@@ -1548,7 +1604,7 @@ function renderQuickChips() {
 
         chip.appendChild(plus);
         chip.appendChild(label);
-        chip.addEventListener('click', () => enqueuePreset(preset));
+        chip.addEventListener('click', () => insertPresetIntoComposer(preset));
         ui.quickChipsEl.appendChild(chip);
     });
 }
@@ -1770,16 +1826,9 @@ function renderPresetsList() {
             };
 
             actions.appendChild(
-                makeBtn('+ 加入队列', '直接加入当前会话的发送队列', () => enqueuePreset(preset), 'ttaq-btn-accent'),
-            );
-            actions.appendChild(
-                makeBtn('填入编辑框', '复制到队列输入框以便微调后入队', () => {
-                    if (ui.composerInput) {
-                        ui.composerInput.value = preset.text;
-                        switchTab('queue');
-                        ui.composerInput.focus();
-                    }
-                }),
+                makeBtn('填入输入框', '追加到队列输入框（不换行），再由你选择整段或分条入队', () => {
+                    insertPresetIntoComposer(preset);
+                }, 'ttaq-btn-accent'),
             );
             actions.appendChild(makeBtn('↑', '上移', () => movePreset(idx, -1), '', idx === 0));
             actions.appendChild(
