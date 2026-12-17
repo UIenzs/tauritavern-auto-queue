@@ -639,57 +639,6 @@
     font-size: 12.5px;
 }
 
-/* Export completion banner (1-tap share to jsonl-reader) */
-.ttaq-export-banner {
-    position: fixed;
-    left: 50%;
-    bottom: 78px;
-    transform: translateX(-50%);
-    z-index: 9999;
-    width: calc(100vw - 24px);
-    max-width: 460px;
-    padding: 10px 12px;
-    border-radius: 12px;
-    background: rgba(16, 24, 39, 0.96);
-    color: #f9fafb;
-    border: 1px solid rgba(16, 185, 129, 0.55);
-    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.55);
-    display: none;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: 13px;
-}
-
-.ttaq-export-banner.ttaq-show {
-    display: flex;
-}
-
-.ttaq-export-banner-text {
-    flex: 1;
-    min-width: 0;
-    font-weight: 600;
-    color: #6ee7b7;
-    line-height: 1.35;
-}
-
-.ttaq-export-banner-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-}
-
-.ttaq-select {
-    padding: 6px 8px;
-    border-radius: 6px;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.22));
-    background: rgba(0, 0, 0, 0.35);
-    color: inherit;
-    font-size: 12.5px;
-    max-width: 190px;
-}
-
 /* Toast notification */
 .ttaq-toast {
     position: fixed;

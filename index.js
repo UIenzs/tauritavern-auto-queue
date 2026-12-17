@@ -11,7 +11,7 @@
  */
 
 const EXT_NAMESPACE = 'tt-auto-send-queue';
-const EXT_VERSION = '1.2.0';
+const EXT_VERSION = '1.1.1';
 const SETTINGS_STORAGE_KEY = `${EXT_NAMESPACE}:settings:v1`;
 const PRESETS_STORAGE_KEY = `${EXT_NAMESPACE}:presets:v1`;
 const FALLBACK_QUEUE_PREFIX = `${EXT_NAMESPACE}:queue:`;
@@ -32,8 +32,6 @@ const DEFAULT_SETTINGS = {
     errorRulesText: DEFAULT_ERROR_RULES,
     notifyOnComplete: true,
     keepAwake: true,
-    /** @type {'banner' | 'auto_save' | 'off'} */
-    onCompleteExportMode: 'banner',
 };
 
 const state = {
@@ -64,8 +62,6 @@ const state = {
     cooldownTickId: null,
     wakeLock: null,
     currentChatKey: null,
-    cachedExport: null,
-    exportBusy: false,
     settings: { ...DEFAULT_SETTINGS },
     panelOpen: false,
 };
@@ -81,7 +77,6 @@ const ui = {
     subtitle: null,
     toggleRunBtn: null,
     sendNowBtn: null,
-    exportShareTopBtn: null,
     clearBtn: null,
     delayInput: null,
     tabBtns: {},
@@ -109,8 +104,6 @@ const ui = {
     resetRulesBtn: null,
     notifyInput: null,
     keepAwakeInput: null,
-    onCompleteExportSelect: null,
-    exportBannerEl: null,
     // Toast
     toastEl: null,
     toastTimer: null,
@@ -447,237 +440,8 @@ function triggerErrorNotice(reason) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// JSONL Export & Android System Share (to jsonl-reader)
-// ---------------------------------------------------------------------------
-
-function sanitizeFileName(name) {
-    return String(name || '对话记录')
-        .replace(/[\\/:*?"<>|\r\n]+/g, '_')
-        .trim() || '对话记录';
-}
-
-async function buildCurrentChatJsonl() {
-    const ctx = getSTContext();
-    try {
-        if (typeof ctx?.saveChatConditional === 'function') {
-            await ctx.saveChatConditional();
-        }
-    } catch {
-        // Ignore save errors and continue exporting
-    }
-
-    let ttRef = null;
-    try {
-        ttRef = getTTChatApi()?.current?.ref?.() ?? null;
-    } catch {
-        ttRef = null;
-    }
-
-    const isGroup = ttRef ? ttRef.kind === 'group' : Boolean(ctx?.groupId);
-    const rawFile = String(
-        ttRef?.fileName || ttRef?.chatId || ctx?.getCurrentChatId?.() || ctx?.chatId || '',
-    )
-        .replace(/\.jsonl$/i, '')
-        .trim();
-
-    const charObj =
-        !isGroup && Array.isArray(ctx?.characters) && ctx?.characterId != null
-            ? ctx.characters[ctx.characterId]
-            : null;
-    const avatarUrl = charObj?.avatar || ttRef?.characterId || '';
-    const groupObj =
-        isGroup && Array.isArray(ctx?.groups)
-            ? ctx.groups.find((g) => String(g?.id) === String(ttRef?.chatId ?? ctx?.groupId))
-            : null;
-    const charName = String(groupObj?.name || charObj?.name || ctx?.name2 || '对话记录').trim() || '对话记录';
-
-    let baseName = rawFile;
-    if (!baseName) {
-        baseName = charName;
-    } else if (!baseName.toLowerCase().startsWith(charName.toLowerCase())) {
-        baseName = `${charName} - ${baseName}`;
-    }
-    baseName = sanitizeFileName(baseName);
-
-    // 1. Primary path: TauriTavern / SillyTavern official `/api/chats/export` (reads full history from Rust backend)
-    if (rawFile) {
-        try {
-            const headers =
-                typeof ctx?.getRequestHeaders === 'function'
-                    ? ctx.getRequestHeaders()
-                    : { 'Content-Type': 'application/json' };
-            const body = {
-                is_group: isGroup,
-                avatar_url: isGroup ? undefined : avatarUrl,
-                ch_name: isGroup ? undefined : charName,
-                file: `${rawFile}.jsonl`,
-                exportfilename: `${baseName}.jsonl`,
-                format: 'jsonl',
-            };
-            const res = await fetch('/api/chats/export', {
-                method: 'POST',
-                headers,
-                body: JSON.stringify(body),
-            });
-            if (res.ok) {
-                const data = await res.json();
-                if (typeof data?.result === 'string' && data.result.trim().length > 0) {
-                    return { baseName, jsonlText: data.result };
-                }
-            }
-        } catch (err) {
-            console.warn(`[${EXT_NAMESPACE}] /api/chats/export fallback to memory:`, err);
-        }
-    }
-
-    // 2. Fallback path: serialize active context chat array to standard ST JSONL
-    const chatArr = Array.isArray(ctx?.chat) ? ctx.chat.filter(Boolean) : [];
-    if (chatArr.length === 0) {
-        throw new Error('当前没有可导出的聊天消息');
-    }
-    const headerObj = {
-        user_name: ctx?.name1 || 'User',
-        character_name: charName,
-        create_date: new Date().toISOString(),
-        chat_metadata: ctx?.chat_metadata || {},
-    };
-    const lines = [JSON.stringify(headerObj), ...chatArr.map((m) => JSON.stringify(m))];
-    return { baseName, jsonlText: lines.join('\n') };
-}
-
-function downloadJsonlFile(prepared) {
-    const { baseName, jsonlText } = prepared;
-    const fileName = `${baseName}.jsonl`;
-    const blob = new Blob([jsonlText], { type: 'application/jsonl' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = fileName;
-    a.style.display = 'none';
-    document.body.appendChild(a);
-    a.click();
-    // Keep object URL alive for 20s so TauriTavern's native staging bridge finishes reading bytes
-    setTimeout(() => {
-        a.remove();
-        URL.revokeObjectURL(url);
-    }, 20000);
-}
-
-function buildShareableFileCandidate(baseName, jsonlText) {
-    if (typeof File !== 'function' || typeof navigator.share !== 'function') {
-        return null;
-    }
-    // jsonl-reader accepts .jsonl, .json, and .txt in ACTION_SEND and strips /\.(jsonl|json|txt)$/i identically.
-    // Chromium Android WebView's Web Share allowlist blocks some custom extensions/MIME types, so test in priority order.
-    const candidates = [
-        { name: `${baseName}.jsonl`, type: 'text/plain' },
-        { name: `${baseName}.jsonl`, type: 'application/json' },
-        { name: `${baseName}.jsonl`, type: 'application/octet-stream' },
-        { name: `${baseName}.json`, type: 'application/json' },
-        { name: `${baseName}.txt`, type: 'text/plain' },
-    ];
-
-    for (const c of candidates) {
-        try {
-            const file = new File([jsonlText], c.name, { type: c.type });
-            if (typeof navigator.canShare !== 'function' || navigator.canShare({ files: [file] })) {
-                return file;
-            }
-        } catch {
-            // Try next candidate
-        }
-    }
-    return null;
-}
-
-async function sharePreparedToReader(prepared) {
-    const shareFile = buildShareableFileCandidate(prepared.baseName, prepared.jsonlText);
-    if (shareFile) {
-        try {
-            await navigator.share({
-                files: [shareFile],
-                title: `${prepared.baseName}.jsonl`,
-            });
-            hideExportBanner();
-            return;
-        } catch (err) {
-            if (err?.name === 'AbortError') {
-                // User cancelled the Android share sheet
-                return;
-            }
-            console.warn(`[${EXT_NAMESPACE}] navigator.share failed, falling back to save:`, err);
-        }
-    }
-
-    // Fallback when Web Share API is unavailable or rejected (e.g. desktop or expired gesture)
-    downloadJsonlFile(prepared);
-    hideExportBanner();
-    showToast('已调起文件保存面板，保存后可用阅读器打开');
-}
-
-async function exportAndShareCurrentChat() {
-    if (state.exportBusy) return;
-    state.exportBusy = true;
-    try {
-        const prepared = await buildCurrentChatJsonl();
-        state.cachedExport = prepared;
-        await sharePreparedToReader(prepared);
-    } catch (err) {
-        showToast(`导出失败：${err?.message || err}`, 3200);
-    } finally {
-        state.exportBusy = false;
-    }
-}
-
-async function exportAndSaveCurrentChat() {
-    if (state.exportBusy) return;
-    state.exportBusy = true;
-    try {
-        const prepared = await buildCurrentChatJsonl();
-        state.cachedExport = prepared;
-        downloadJsonlFile(prepared);
-        hideExportBanner();
-    } catch (err) {
-        showToast(`导出失败：${err?.message || err}`, 3200);
-    } finally {
-        state.exportBusy = false;
-    }
-}
-
-function showExportBanner(prepared) {
-    state.cachedExport = prepared;
-    if (ui.exportBannerEl) {
-        ui.exportBannerEl.classList.add('ttaq-show');
-    }
-}
-
-function hideExportBanner() {
-    if (ui.exportBannerEl) {
-        ui.exportBannerEl.classList.remove('ttaq-show');
-    }
-}
-
-async function handlePostCompletionExport() {
-    const mode = state.settings.onCompleteExportMode || 'banner';
-    if (mode === 'off') return;
-
-    try {
-        const prepared = await buildCurrentChatJsonl();
-        state.cachedExport = prepared;
-        if (mode === 'auto_save') {
-            downloadJsonlFile(prepared);
-        } else {
-            showExportBanner(prepared);
-        }
-    } catch (err) {
-        console.warn(`[${EXT_NAMESPACE}] Post-completion export prepare failed:`, err);
-    }
-}
-
 function triggerCompletionNotice() {
     showToast('队列消息已全部发送并回复完成');
-    handlePostCompletionExport();
     if (!state.settings.notifyOnComplete) return;
 
     try {
@@ -1131,8 +895,6 @@ function bindSillyTavernEvents() {
         state.turnFinishPending = false;
         state.editingId = null;
         state.sentInRunCount = 0;
-        state.cachedExport = null;
-        hideExportBanner();
 
         await loadQueueForCurrentChat();
         state.status = state.queue.length > 0 && wasActive ? 'paused' : 'idle';
@@ -1347,7 +1109,6 @@ function buildPanelDOM() {
             <div class="ttaq-controls">
                 <button type="button" class="ttaq-btn ttaq-btn-primary" id="ttaq_toggle_run_btn">▶ 开始队列</button>
                 <button type="button" class="ttaq-btn" id="ttaq_send_now_btn" title="立即发送队首消息">⏭ 立即发</button>
-                <button type="button" class="ttaq-btn" id="ttaq_export_share_top_btn" title="导出当前对话并分享到《酒馆记录阅读器》">📤 发到阅读器</button>
                 <button type="button" class="ttaq-btn ttaq-btn-danger" id="ttaq_clear_btn">🗑 清空</button>
                 <label class="ttaq-inline-delay" title="AI 回复完成后等待多少秒发送下一条">
                     <span>间隔</span>
@@ -1430,23 +1191,6 @@ function buildPanelDOM() {
                 <!-- TAB 3: SETTINGS & ERROR RULES -->
                 <div class="ttaq-tab-pane" id="ttaq_pane_settings">
                     <div class="ttaq-section ttaq-card">
-                        <div class="ttaq-card-title">📤 导出对话到《酒馆记录阅读器》</div>
-                        <label class="ttaq-setting-row">
-                            <span>队列跑完后导出动作</span>
-                            <select class="ttaq-select" id="ttaq_complete_export_select">
-                                <option value="banner">弹出「发到阅读器」快捷条（推荐）</option>
-                                <option value="auto_save">自动弹出系统保存 .jsonl 面板</option>
-                                <option value="off">不自动弹出（仅手动点按钮）</option>
-                            </select>
-                        </label>
-                        <div class="ttaq-composer-btns">
-                            <button type="button" class="ttaq-btn ttaq-btn-accent ttaq-btn-sm" id="ttaq_manual_share_btn">📤 立即分享到阅读器</button>
-                            <button type="button" class="ttaq-btn ttaq-btn-sm" id="ttaq_manual_save_btn">💾 直接保存 .jsonl 文件</button>
-                        </div>
-                        <span class="ttaq-hint">提示：点「分享到阅读器」会直接拉起安卓系统分享，在分享列表长按《酒馆记录阅读器》置顶后，点一下即可直接导入并保留阅读进度！</span>
-                    </div>
-
-                    <div class="ttaq-section ttaq-card">
                         <div class="ttaq-card-title">基础与提醒设置</div>
                         <label class="ttaq-setting-row">
                             <span>全部发完 / 报错暂停时震动与提示音</span>
@@ -1497,19 +1241,6 @@ function buildPanelDOM() {
     toast.id = 'ttaq_toast';
     document.body.appendChild(toast);
 
-    const exportBanner = document.createElement('div');
-    exportBanner.className = 'ttaq-export-banner';
-    exportBanner.id = 'ttaq_export_banner';
-    exportBanner.innerHTML = `
-        <span class="ttaq-export-banner-text">✅ 队列已完成！导出到阅读器？</span>
-        <div class="ttaq-export-banner-actions">
-            <button type="button" class="ttaq-btn ttaq-btn-primary ttaq-btn-sm" id="ttaq_banner_share_btn">📤 发到阅读器</button>
-            <button type="button" class="ttaq-btn ttaq-btn-sm" id="ttaq_banner_save_btn" title="保存 .jsonl 到手机">💾</button>
-            <button type="button" class="ttaq-btn ttaq-btn-sm" id="ttaq_banner_close_btn" title="关闭">✕</button>
-        </div>
-    `;
-    document.body.appendChild(exportBanner);
-
     const fab = document.createElement('button');
     fab.type = 'button';
     fab.className = 'ttaq-fab';
@@ -1520,14 +1251,12 @@ function buildPanelDOM() {
 
     ui.overlay = overlay;
     ui.toastEl = toast;
-    ui.exportBannerEl = exportBanner;
     ui.fab = fab;
     ui.fabBadge = fab.querySelector('.ttaq-badge');
     ui.statusPill = overlay.querySelector('#ttaq_status_pill');
     ui.subtitle = overlay.querySelector('#ttaq_subtitle');
     ui.toggleRunBtn = overlay.querySelector('#ttaq_toggle_run_btn');
     ui.sendNowBtn = overlay.querySelector('#ttaq_send_now_btn');
-    ui.exportShareTopBtn = overlay.querySelector('#ttaq_export_share_top_btn');
     ui.clearBtn = overlay.querySelector('#ttaq_clear_btn');
     ui.delayInput = overlay.querySelector('#ttaq_delay_input');
 
@@ -1564,7 +1293,6 @@ function buildPanelDOM() {
     ui.resetRulesBtn = overlay.querySelector('#ttaq_reset_rules_btn');
     ui.notifyInput = overlay.querySelector('#ttaq_notify_input');
     ui.keepAwakeInput = overlay.querySelector('#ttaq_wakelock_input');
-    ui.onCompleteExportSelect = overlay.querySelector('#ttaq_complete_export_select');
 
     // Close & backdrop events
     overlay.addEventListener('click', (e) => {
@@ -1606,29 +1334,6 @@ function buildPanelDOM() {
             clearQueue();
         }
     });
-
-    // Export / Share bindings
-    ui.exportShareTopBtn.addEventListener('click', () => exportAndShareCurrentChat());
-    overlay.querySelector('#ttaq_manual_share_btn').addEventListener('click', () => exportAndShareCurrentChat());
-    overlay.querySelector('#ttaq_manual_save_btn').addEventListener('click', () => exportAndSaveCurrentChat());
-
-    // Completion banner uses pre-fetched cachedExport so navigator.share executes synchronously on tap gesture!
-    exportBanner.querySelector('#ttaq_banner_share_btn').addEventListener('click', () => {
-        if (state.cachedExport) {
-            sharePreparedToReader(state.cachedExport);
-        } else {
-            exportAndShareCurrentChat();
-        }
-    });
-    exportBanner.querySelector('#ttaq_banner_save_btn').addEventListener('click', () => {
-        if (state.cachedExport) {
-            downloadJsonlFile(state.cachedExport);
-            hideExportBanner();
-        } else {
-            exportAndSaveCurrentChat();
-        }
-    });
-    exportBanner.querySelector('#ttaq_banner_close_btn').addEventListener('click', hideExportBanner);
 
     // Track caret position in composer so tapping quick chips inserts seamlessly without forcing newline
     const syncComposerCaret = () => {
@@ -1734,10 +1439,6 @@ function buildPanelDOM() {
             requestWakeLock();
         }
     });
-    ui.onCompleteExportSelect.addEventListener('change', () => {
-        state.settings.onCompleteExportMode = ui.onCompleteExportSelect.value;
-        saveSettings();
-    });
 }
 
 function syncSettingsInputsFromState() {
@@ -1749,9 +1450,6 @@ function syncSettingsInputsFromState() {
     ui.errorRulesInput.value = state.settings.errorRulesText ?? '';
     ui.notifyInput.checked = Boolean(state.settings.notifyOnComplete);
     ui.keepAwakeInput.checked = Boolean(state.settings.keepAwake);
-    if (ui.onCompleteExportSelect) {
-        ui.onCompleteExportSelect.value = state.settings.onCompleteExportMode || 'banner';
-    }
 }
 
 function mountInputBarButtons() {
